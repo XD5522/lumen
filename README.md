@@ -4,9 +4,9 @@
 
 Lumen 是一个用 **Rust** 编写的原生桌面机箱灯光小工具：通过 **OpenRGB SDK** 控制主板/机箱灯光，提供主板厂商软件通常没有的**可靠定时关闭/打开灯光**，以及手动的点亮、熄灭、亮度与颜色调节。默认只接管机箱/主板类灯光；显卡、内存、键盘、手柄等其他设备可在软件里逐台打开接管，并为每台接管设备设置独立的静态颜色、亮度或“保持熄灭”。定时规则可按设备范围生效（例如只关某台风扇），并可在界面中编辑已有规则。
 
-一个 `lumen.exe` 同时包含**原生桌面窗口、系统托盘、调度与状态机、本地 API、OpenRGB 托管和开机自启安装**。直接运行就会打开 WinUI 3 / Fluent 风格的原生窗口；点右上角关闭按钮会**最小化到任务栏**继续工作（保留任务栏按钮和托盘图标，不退出进程）；登录自启的 `gui --minimized` 仍只驻留托盘、不占任务栏。不需要浏览器、不需要命令行、也不需要任何 `.bat` / `.ps1` 脚本。
+一个 `lumen.exe` 同时包含**原生桌面窗口、系统托盘、调度与状态机、本地 API、OpenRGB 托管和开机自启安装**。直接运行就会打开 WinUI 3 / Fluent 风格的原生窗口；点右上角 × 关闭按钮会**收进系统托盘通知区**（Windows 11 默认在任务栏右下角 `^` 隐藏图标面板中）继续在后台工作，任务栏和 Alt+Tab 都不再显示 Lumen；任务栏标题栏的“—”按钮才是普通最小化到任务栏（保留任务栏按钮与 Alt+Tab）。登录自启的 `gui --minimized` 同样只驻留托盘。不需要浏览器、不需要命令行、也不需要任何 `.bat` / `.ps1` 脚本。
 
-> 当前版本 `0.2.2`，许可 MIT（见 [LICENSE](LICENSE)）。实现细节见 [docs/DESIGN.md](docs/DESIGN.md)，带注释的配置示例见 [config.example.toml](config.example.toml)。
+> 当前版本 `0.2.3`，许可 MIT（见 [LICENSE](LICENSE)）。实现细节见 [docs/DESIGN.md](docs/DESIGN.md)，带注释的配置示例见 [config.example.toml](config.example.toml)。
 
 ![原生窗口概览（真实 OpenRGB 后端，默认只接管主板）](docs/screenshot-native.png)
 
@@ -16,8 +16,8 @@ Lumen 是一个用 **Rust** 编写的原生桌面机箱灯光小工具：通过 
 ## 核心特性
 
 - **原生桌面窗口 + 系统托盘**：基于 `eframe/egui 0.31` 自绘 WinUI 3 / Fluent 风格界面，`tray-icon` 提供托盘图标与菜单，`rfd` 提供系统文件选择框。不打开浏览器，没有内置 WebView，也不用命令行才能操作。
-- **关闭按钮最小化到任务栏（v0.2.2）**：点右上角 × 由系统原生最小化并保留任务栏按钮与托盘图标，进程继续定时/调光，不退出；登录自启的 `gui --minimized` 仍只驻留托盘、不占任务栏。真正退出仅托盘「退出」、`lumen stop`、`/api/shutdown`（或托盘不可用时关闭）。v0.2.2 通过首帧缓存 HWND（`raw-window-handle` 0.6）修复了重启后关闭无响应/窗口停住不消失的问题。
-- **单文件下载即用**：GitHub Release 页面提供 Windows x64 单文件 `Lumen-v0.2.2-windows-x64.exe`，保存后双击即可运行；源码构建得到的是同一个 `lumen.exe`，功能一致。
+- **关闭按钮 × 收进系统托盘通知区（v0.2.3）**：点右上角 × 后，窗口改为工具窗口并最小化，**任务栏按钮消失、Alt+Tab 切不到**，只在托盘通知区保留图标（Windows 11 默认收在任务栏右下角 `^` 隐藏图标面板），进程继续定时/调光。标题栏的**“—”按钮**才是普通最小化到任务栏（保留任务栏按钮、Alt+Tab 可切换）。真正退出仅托盘「退出」、`lumen stop`、`/api/shutdown`（或托盘不可用时关闭）。首帧由 UI 线程缓存 HWND（`raw-window-handle` 0.6）供工作线程直接复用，修复了重启后关闭无响应/窗口停住不消失的问题。
+- **单文件下载即用**：GitHub Release 页面提供 Windows x64 单文件 `Lumen-v0.2.3-windows-x64.exe`，保存后双击即可运行；源码构建得到的是同一个 `lumen.exe`，功能一致。
 - **默认只接管机箱/主板类，其他设备逐台可选**：默认类别为 `主板 / 机箱 / 机箱风扇 / 灯带 / 电源 / 散热器`；显卡、内存、键盘、鼠标、手柄等仍显示在设备列表但默认不写入。可在界面「设备」页逐台打开接管，或写入 `[[backend.device_settings]]`。
 - **每台设备可选灯光方案**：已接管设备可选「跟随全局」（使用全局颜色/亮度）、「自定义」（本设备独立颜色与 1–100 亮度）或「保持熄灭」（全局开灯时也保持全黑）；全局关灯或手动关灯时所有接管设备统一熄灭。单台设备的方案不影响全局或其他设备。
 - **可靠定时，可按设备定向**：每条规则可设 `targets`（空 = 全部受接管设备），按系统本地时间、按星期循环触发；每台受接管设备取“最近一次适用于它的启用规则”的动作，没有适用规则默认点亮；补齐睡眠/关机期间错过的定时点，同分钟冲突熄灭优先。
@@ -77,12 +77,12 @@ Lumen 是一个用 **Rust** 编写的原生桌面机箱灯光小工具：通过 
 
 ### 1. 直接下载运行（推荐给普通用户）
 
-在 [GitHub Releases v0.2.2](https://github.com/XD5522/lumen/releases/tag/v0.2.2) 页面下载 `Lumen-v0.2.2-windows-x64.exe`（直链：[Lumen-v0.2.2-windows-x64.exe](https://github.com/XD5522/lumen/releases/download/v0.2.2/Lumen-v0.2.2-windows-x64.exe)，仓库源码：[XD5522/lumen](https://github.com/XD5522/lumen)）：
+在 [GitHub Releases v0.2.3](https://github.com/XD5522/lumen/releases/tag/v0.2.3) 页面下载 `Lumen-v0.2.3-windows-x64.exe`（直链：[Lumen-v0.2.3-windows-x64.exe](https://github.com/XD5522/lumen/releases/download/v0.2.3/Lumen-v0.2.3-windows-x64.exe)，仓库源码：[XD5522/lumen](https://github.com/XD5522/lumen)）：
 
 - **单文件、双击即运行**：保存后直接双击，不需要安装程序或任何运行时。首次运行且没有配置时，会自动创建 Mock 演示配置并打开原生窗口，不控制真实硬件。
 - **需要真实控光请另装 OpenRGB**，然后在原生窗口的「设备」页选择 `OpenRGB.exe`，或以管理员终端运行 `install --openrgb-path "C:\OpenRGB\OpenRGB.exe"` 安装开机自启（见下文）。
-- 本次 `v0.2.2` Windows x64 release 产物为 12,483,584 字节，SHA-256：`f47599557d290194ab395dd7afc41134529a2eb92c2ec4a4096da14359d6d2e7`。仓库内 [dist/lumen.exe](dist/lumen.exe) 与本次 release 构建哈希一致；Release 资产文件名带上版本与平台。
-- **下载版与源码构建版的关系**：Release 文件就是执行 `cargo build --release` 得到的单个 `lumen.exe`，功能完全相同；下载版不需要 Rust 工具链。Release 资产与 `SHA256SUMS.txt` 一并发布在 [v0.2.2 Release](https://github.com/XD5522/lumen/releases/tag/v0.2.2)。
+- 本次 `v0.2.3` Windows x64 release 产物为 12,481,536 字节，SHA-256：`290641bea681046cb61574ab9e1745b1c3b6c5169a090f15824b199e72ec6d13`。仓库内 [dist/lumen.exe](dist/lumen.exe) 与本次 release 构建哈希一致；Release 资产文件名带上版本与平台。
+- **下载版与源码构建版的关系**：Release 文件就是执行 `cargo build --release` 得到的单个 `lumen.exe`，功能完全相同；下载版不需要 Rust 工具链。Release 资产与 `SHA256SUMS.txt` 一并发布在 [v0.2.3 Release](https://github.com/XD5522/lumen/releases/tag/v0.2.3)。
 
 ### 2. 从源码构建（可选）
 
@@ -146,7 +146,7 @@ Copy-Item .\target\release\lumen.exe "$dir\lumen.exe" -Force
 ### 5. 日常使用
 
 - **打开/显示窗口**：双击 `lumen.exe`，或运行 `lumen.exe open`（对已运行的托盘实例请求显示窗口；未运行时启动为可见窗口）。
-- **关闭窗口**：点右上角 × 会**最小化到任务栏**（v0.2.2 起），保留任务栏按钮与托盘图标，继续定时与调光，**不退出进程**；从任务栏点击图标由系统还原，也可点托盘左键/「显示 Lumen」或运行 `lumen.exe open` 恢复。登录自启的 `gui --minimized` 仍只驻留系统托盘、不占任务栏。要真正退出请用托盘菜单「退出」、`lumen.exe stop` 或 `lumen.exe uninstall`。
+- **关闭窗口**：点右上角 × 会把 Lumen **收进系统托盘通知区**（v0.2.3）：窗口切换为工具窗口并最小化，任务栏按钮消失、Alt+Tab 切不到，只在托盘通知区的隐藏图标面板保留图标（Windows 11 默认在任务栏右下角 `^` 里），进程继续后台运行、继续定时与调光。点托盘图标左键/双击、托盘菜单「显示 Lumen」或运行 `lumen.exe open` 恢复窗口、任务栏按钮与 Alt+Tab。标题栏的**“—”最小化按钮**仍是普通最小化到任务栏（保留任务栏按钮/Alt+Tab），与关闭按钮 × 不同。要真正退出请用托盘菜单「退出」、`lumen.exe stop` 或 `lumen.exe uninstall`。
 - **查看状态**：`lumen.exe status`（或 `--json`）。
 - **退出并取消自启**：`lumen.exe uninstall`（保留配置、状态与日志；不会删除 OpenRGB 或 exe）。
 - 托盘图标右键菜单提供「显示 Lumen」「开灯」「关灯」「恢复自动」「退出」；左键单击/双击托盘图标显示窗口（具体以界面章节为准）。
@@ -201,9 +201,9 @@ Lumen 的主界面是 Windows 桌面上的原生小工具窗口（截图见页�
 **系统托盘**
 
 - 右键托盘图标弹出菜单：「显示 Lumen」、分隔线、「开灯」「关灯」「恢复自动」、分隔线、「退出」。左键单击或双击托盘图标也会显示主窗口。
-- 关闭窗口（右上角 ×）在 v0.2.2 起是**最小化到任务栏**：UI 发送 `ViewportCommand::CancelClose` + `Minimized(true)` 让系统原生最小化，保留任务栏按钮和托盘图标、进程不退出；不再切工具窗口或收进托盘。最小化期间暂停约 250 ms 的定时重绘，CPU 空闲（见[性能与资源占用](#性能与资源占用)）。
+- 关闭窗口（右上角 ×）在 v0.2.3 是**收进系统托盘通知区**：UI 捕获 `CloseRequested` 后发送 `ViewportCommand::CancelClose` 并置位 `hide_request`（非 Windows 回退 `Visible(false)`）；托盘工作线程调用 `enter_tray` 把窗口改为 `WS_EX_TOOLWINDOW`（去掉 `WS_EX_APPWINDOW`）并 `ShowWindow(SW_MINIMIZE)`。窗口最小化且**不再占任务栏、不出现在 Alt+Tab**，只在托盘通知区隐藏图标面板保留图标，进程继续后台运行；约 120 ms 后工作线程回收工作集（实测 WS≈3.9 MB、CPU 0 s/2 s）。标题栏的**“—”按钮**由系统普通最小化到任务栏，保留任务栏按钮、Alt+Tab 仍可切换。最小化/托盘期间暂停约 250 ms 定时重绘，CPU 空闲（见[性能与资源占用](#性能与资源占用)）。
 - 从任务栏点击图标由系统还原；点击托盘左键/双击、托盘菜单「显示 Lumen」、`/api/gui/show` 或运行 `lumen.exe open` 时，工作线程执行 `SW_RESTORE`/`SW_SHOW`/置前并发送 `Visible(true)` + `Focus`，恢复窗口与标题。要真正退出请用托盘菜单「退出」、`lumen.exe stop` 或 `/api/shutdown`（或托盘创建失败时点关闭）；最小化状态下退出时工作线程若检测到 `IsIconic` 会先恢复再投递 `WM_CLOSE`，可正常结束进程。
-- 托盘事件在独立线程中轮询；**`gui --minimized` 启动**仍由首帧的托盘工作线程 `enter_tray` 切换工具窗口（`WS_EX_TOOLWINDOW`，去掉 `WS_EX_APPWINDOW`）+ 最小化，只驻留托盘、不占任务栏（实测 `ex=0x190`、iconic、WS≈3 MB）；从托盘打开后 `worker_show` 恢复 `WS_EX_APPWINDOW`（`0x40110`），之后再点关闭即最小化到任务栏。工作线程只通过 UI 首帧缓存的 HWND 操作原生窗口（`raw-window-handle` 0.6），不再在最小化状态下枚举窗口，避免重启后关闭/恢复卡住。
+- 托盘事件在独立线程中轮询。**`gui --minimized` 登录自启**同样由首帧托盘工作线程 `enter_tray` 切工具窗口（`WS_EX_TOOLWINDOW`，去掉 `WS_EX_APPWINDOW`）+ 最小化，只驻留托盘、不占任务栏（实测 `ex=0x190`、iconic、WS≈3 MB）。从托盘打开时 `worker_show` 恢复 `WS_EX_APPWINDOW`（实测 `0x40110`）正常显示，任务栏按钮与 Alt+Tab 恢复；从托盘打开后再点 × 又重新切回 `ex=0x190` 收进托盘。工作线程通过 UI 首帧缓存的 HWND（`raw-window-handle` 0.6）直接操作原生窗口，不再从工作线程枚举窗口，避免重启后关闭/恢复卡住。
 - 如果系统托盘创建失败，Lumen 会回退为显示窗口并在窗口顶部提示“系统托盘不可用…关闭窗口将直接退出”，不会留下看不见的后台进程。
 
 **后端切换与响应性**
@@ -216,39 +216,42 @@ Lumen 的主界面是 Windows 桌面上的原生小工具窗口（截图见页�
 
 ## 性能与资源占用
 
-Lumen 是常驻系统托盘、可最小化到任务栏的小工具，因此专门优化了最小化状态下的 CPU 占用与常驻物理内存（Working Set）。v0.2.2 进一步修复“重启后点关闭按钮无反应”，并明确区分“关闭按钮”与“登录自启托盘驻留”。
+Lumen 是常驻系统托盘通知区的小工具（Windows 11 默认收在任务栏右下角 `^` 隐藏图标面板中）；窗口也可通过标题栏的“—”按钮做普通最小化。v0.2.3 修正了关闭按钮语义：**点右上角 × 收进托盘通知区**（任务栏与 Alt+Tab 都不显示）；**任务栏“—”按钮才是普通最小化**（保留任务栏按钮/Alt+Tab）；同时保留 v0.2.2 的窗口句柄缓存修复。
 
-### 关闭到任务栏 / 托盘驻留的 CPU 与工作集回收
+### 收托盘 / 最小化时的 CPU 与工作集回收
 
-- **旧问题**：旧实现用 `ViewportCommand::Visible(false)` 真正隐藏窗口；在 Windows `wgpu`/DX12 下，隐藏窗口仍持续重绘，托盘状态实测约 1 个 CPU 核心满载（5 秒消耗 5.02 秒 CPU 时间），Working Set 仍约 367 MB。后来曾改为“关闭按钮 = 切工具窗口 + 最小化为托盘”，但依赖托盘工作线程用 `EnumWindows` 找窗口；重启后从托盘恢复再点关闭可能卡在窗口枚举，表现为关闭无反应、窗口停止重绘但留在屏幕上（v0.2.2 修复）。
-- **关闭按钮 → 最小化到任务栏（v0.2.2）**：右上角 × 由 UI 线程发送 `ViewportCommand::CancelClose` 与 `ViewportCommand::Minimized(true)`，由系统原生最小化；**保留任务栏按钮与托盘图标**、进程继续运行、不退出。最小化期间暂停约 250 ms 的定时重绘；UI 置位 `trim_request`，托盘工作线程约 120 ms 后调用 `SetProcessWorkingSetSize(GetCurrentProcess(), -1, -1)` 回收工作集。点击任务栏图标由系统还原；从托盘左键/「显示 Lumen」/`lumen open` 由工作线程 `SW_RESTORE`/`SW_SHOW`/置前并同步 `Visible(true)` + `Focus`。
-- **`gui --minimized` 登录自启/托盘驻留**：保持原设计，首帧仍由托盘工作线程 `enter_tray` 切换 `WS_EX_TOOLWINDOW`（去掉 `WS_EX_APPWINDOW`）+ `SW_MINIMIZE`，**只驻留托盘、不占任务栏**（实测扩展样式 `0x190`、iconic、WS ≈ 3 MB）。从托盘/窗口打开后 `worker_show` 恢复 `WS_EX_APPWINDOW`（实测 `0x40110`）；之后再点关闭就是最小化到任务栏，不再切回工具窗口/收进托盘。
-- **窗口句柄缓存（v0.2.2 根因修复）**：首帧由 UI 线程通过 eframe `raw_window_handle`（`raw-window-handle = "0.6"` 直接依赖）取出 Win32 HWND，存入 UI 与托盘工作线程共享的 `Arc<Mutex<Option<isize>>> hwnd_cache`；`worker_show` 只用缓存句柄，`enter_tray`/关闭投递/退出也优先复用，不再在窗口最小化时从工作线程调用 `find_window` 做 `EnumWindows/GetWindowTextW` 枚举（仅缓存尚未建立的极端情况保留 fallback）。这样重启后从托盘恢复再关闭不会因枚举阻塞而失效。
-- **真正退出**：仅托盘「退出」、`lumen stop`、`/api/shutdown`（或托盘创建失败时点关闭）。最小化状态下退出时，工作线程若 `IsIconic` 为真先恢复显示并同步可见标志，再投递 `WM_CLOSE`，进程可正常结束。
+- **旧问题**：最初用 `ViewportCommand::Visible(false)` 真正隐藏窗口；在 Windows `wgpu`/DX12 下隐藏窗口仍持续重绘，实测约 1 个 CPU 核心满载（5 秒消耗 5.02 秒 CPU 时间），Working Set 仍约 367 MB。v0.2.2 曾把关闭按钮改成“最小化到任务栏”，但用户明确希望关闭后缩进系统托盘通知区的隐藏图标区（任务栏与 Alt+Tab 都不显示），因此 v0.2.3 把关闭行为改回正确的收托盘。旧版依赖托盘工作线程用 `EnumWindows/GetWindowTextW` 找窗口，重启后从托盘恢复再点关闭可能卡在窗口枚举，表现为关闭无反应、窗口停止重绘但留在屏幕上；v0.2.2 起的句柄缓存修复在 v0.2.3 保留。
+- **关闭按钮 × → 收进系统托盘通知区（v0.2.3）**：`handle_window_events` 收到 `CloseRequested` 后发送 `ViewportCommand::CancelClose`、置位 `hide_request`；托盘工作线程 `enter_tray` 将窗口改为 `WS_EX_TOOLWINDOW`（清除 `WS_EX_APPWINDOW`）并 `ShowWindow(SW_MINIMIZE)`。窗口被最小化且不再占任务栏、不出现在 Alt+Tab，只在系统托盘通知区保留图标（Windows 11 默认位于任务栏右下角 `^` 隐藏图标弹出面板）；进程继续后台运行。约 120 ms 后调用 `SetProcessWorkingSetSize(GetCurrentProcess(), -1, -1)` 回收工作集（实测 WS≈3.9 MB、CPU 0 s/2 s）。非 Windows 回退为 `ViewportCommand::Visible(false)`。
+- **任务栏标题栏的“—”最小化按钮 → 普通最小化（不是收托盘）**：由系统原生最小化到任务栏，**保留任务栏按钮、Alt+Tab 仍可切换**；点击任务栏按钮由系统还原。只有右上角 × 才是收进托盘通知区。普通最小化/托盘期间都暂停约 250 ms 定时重绘，CPU 空闲；关闭收托盘/`--minimized` 路径由工作线程执行工作集回收。
+- **登录自启 `gui --minimized`（保持托盘驻留）**：首帧由托盘工作线程 `enter_tray` 切工具窗口 + 最小化，不占任务栏（实测 `ex=0x190`、iconic、WS≈3 MB）。从托盘打开时 `worker_show` 恢复 `WS_EX_APPWINDOW`（实测 `0x40110`）正常显示，任务栏按钮与 Alt+Tab 正常；从托盘打开后再点 ×，又重新切回 `WS_EX_TOOLWINDOW`（`0x190`）收进托盘。
+- **窗口句柄缓存（v0.2.2 根因修复，v0.2.3 保留）**：首帧在 UI 线程通过 eframe `raw_window_handle`（`raw-window-handle = "0.6"` 直接依赖）取 Win32 HWND，存入 UI 与托盘工作线程共享的 `Arc<Mutex<Option<isize>>> hwnd_cache`；`enter_tray`、`worker_show`、`worker_close` 直接复用缓存句柄，`worker_show` 不再调用 `find_window` 枚举窗口（`enter_tray`/`worker_close` 仅在缓存为空时保留 fallback）。这修复了重启后从托盘恢复再点关闭时工作线程卡在 `EnumWindows/GetWindowTextW` 导致关闭无响应的问题。
+- **恢复显示**：托盘图标左键单击/双击、托盘菜单「显示 Lumen」、`lumen open` 或 `/api/gui/show` 触发 `worker_show`：用缓存 HWND 执行 `SW_RESTORE`/`SW_SHOW`/`SetForegroundWindow`，再发送 `ViewportCommand::Visible(true)` + `Focus` 并重绘；恢复后任务栏按钮与 Alt+Tab 正常。任务栏“—”最小化后的还原由系统任务栏完成。
+- **真正退出**：仅托盘菜单「退出」、`lumen stop`、`/api/shutdown`（或托盘创建失败时点关闭）。托盘隐藏状态下退出时，工作线程先短暂 `worker_show` 恢复显示并同步可见标志，再投递 `WM_CLOSE`，进程正常结束（实测 `alive=False`）。
 - **为什么原生窗口操作必须由工作线程执行**：在 egui `update` 内直接调用 `ShowWindow`/`SetWindowLongPtr` 等 Win32 API 会重入 winit 窗口过程并卡死 UI 线程（实测进程无响应）；因此 UI 线程只发送 egui 视口指令或置位原子标志，原生收托盘/恢复/回收/退出在 `lumen-tray-worker` 中完成。
 - **启动后工作集回收**：进程启动约 3 秒、窗口与 `wgpu` 初始化稳定后，托盘工作线程额外回收一次工作集；即使直接显示窗口启动，常驻物理内存也保持在几十 MB 以内。
 - 托盘创建失败时 `gui --minimized` 保持窗口可见并在顶部提示；关闭会直接退出，绝不留下看不见的进程。
 
 ### 实测数据（Working Set）
 
-环境：v0.2.2 窗口生命周期调试验证（隔离 Mock 实例）与既有 release 观察；Windows x64、`wgpu` DX12；数据来自 Task Manager / Working Set。不同 GPU/驱动、桌面分辨率/刷新率、Windows 版本与运行状态会得到不同数值。
+环境：v0.2.3 隔离 Mock 窗口生命周期调试与既有 release 观察；Windows x64、`wgpu` DX12；数据来自 Task Manager / Working Set。不同 GPU/驱动、桌面分辨率/刷新率、Windows 版本与运行状态会得到不同数值。
 
 | 状态 | 实测 | 说明 |
 | --- | --- | --- |
-| 窗口可见（正常运行） | WS ≈ 15–21 MB | 依页面/使用情况波动；旧隐藏窗口方案 WS ≈ 367 MB、私有 ≈ 408 MB |
-| 点击关闭 → 最小化到任务栏 | WS ≈ 3.2 MB；CPU ≈ 0 s / 2 s | `iconic=True`、`ex=0x40110`（保留任务栏按钮/APPWINDOW 与托盘图标）；约 120 ms 后回收工作集 |
+| 窗口可见（正常运行） | WS ≈ 15–30 MB | 依页面/使用情况波动；旧隐藏窗口方案 WS ≈ 367 MB、私有 ≈ 408 MB |
+| 点右上角 × → 收进托盘通知区 | WS ≈ 3.9 MB；CPU ≈ 0 s / 2 s | `alive=True`、`iconic=True`、`visible=True`、`ex=0x190`（`WS_EX_TOOLWINDOW`、无 `WS_EX_APPWINDOW`；不在任务栏/Alt+Tab）；约 120 ms 后回收工作集 |
 | `gui --minimized` 启动 / 托盘驻留 | WS ≈ 3 MB；`iconic=True`、`ex=0x190` | 工具窗口、不占任务栏；从托盘打开恢复 `ex=0x40110` |
-| 任务栏/托盘重新打开 | 按需回载至可见水平（约 15–21 MB） | WS 随窗口与页面回升；`lumen open` 后 `iconic=False`、标题正常、`ex=0x40110` |
-| OpenRGB 参考 | WS ≈ 33 MB、私有 ≈ 10.7 MB | 同环境参考 |
-| v0.2.2 release 文件 | 12,483,584 字节，SHA-256 `f47599557d290194ab395dd7afc41134529a2eb92c2ec4a4096da14359d6d2e7` | 构建后补全 |
+| 任务栏“—”普通最小化 | CPU 空闲（暂停约 250 ms 定时重绘） | 保留任务栏按钮，Alt+Tab 仍可切换；不切工具窗口 |
+| 重新打开（托盘恢复） | 按需回载至可见水平（约 15–30 MB） | `lumen open` 后 `iconic=False`、`ex=0x40110`、标题正常、任务栏/Alt+Tab 恢复 |
+| OpenRGB 进程参考 | WS ≈ 33 MB、私有 ≈ 10.7 MB | 同环境参考 |
+| v0.2.3 release 文件 | 12,481,536 字节，SHA-256 `290641bea681046cb61574ab9e1745b1c3b6c5169a090f15824b199e72ec6d13` | 最终构建产物 |
 
-v0.2.2 隔离 Mock 调试验证：`gui` 正常启动 → `WM_CLOSE` 后 `iconic=True`、`ex=0x40110`、WS≈3.2 MB、CPU 0 s/2 s → `lumen open` 恢复 `iconic=False`、标题正常、`ex=0x40110` → 再次关闭又最小化 → `lumen stop` 后进程退出（alive=False）。`gui --minimized` 启动：`iconic=True`、`ex=0x190`、WS≈3 MB；`open` 后 `ex=0x40110` 正常显示；再关闭 `iconic=True`、`ex=0x40110`；`stop` 后退出。
+**v0.2.3 隔离 Mock 调试实测**：正常启动 `gui` → `initial visible=True iconic=False ex=0x40110` → `WM_CLOSE` → `alive=True iconic=True visible=True ex=0x190`（TOOLWINDOW，无 APPWINDOW；不在任务栏/Alt+Tab）、WS≈3.9 MB、CPU 0 s/2 s → `lumen open` → `iconic=False`、`ex=0x40110`、标题正常 → 再 `WM_CLOSE` → `iconic=True`、`ex=0x190` → `lumen stop` → 进程退出（`alive=False`）。`gui --minimized` 启动：`iconic=True`、`ex=0x190`、WS≈3 MB；`open` 后 `ex=0x40110` 正常显示；再关闭回到 `iconic=True`、`ex=0x190`；`stop` 后退出。
 
 ### 指标口径（请务必理解）
 
 - 表中的 CPU 是**单核百分比**；不同 GPU/驱动、桌面分辨率/刷新率、Windows 版本、页面内容与实际灯光状态会得到不同数值。
-- **工作集（Working Set，常驻物理内存）显著下降，不等于私有提交量也下降**：最小化到任务栏或托盘后，Lumen 的私有提交量（Commit size）仍约 **400 MB**，主要来自 `wgpu`/DX12 与显卡驱动/渲染栈的预留。这是虚拟提交与驱动保留，不等同于常驻物理内存；Task Manager 的“提交大小 / Commit size”仍会显示约 400 MB，这是预期行为。**不要**把“WS ≈ 3 MB”理解为“总内存只有 3 MB”或“私有内存降到了 3 MB”。
-- 工作集回收只是把暂时不用的页面换出/回收；重新打开窗口时 `wgpu` 会按需重新调入，WS 回升（可见约 15–21 MB）。
+- **工作集（Working Set，常驻物理内存）显著下降，不等于私有提交量也下降**：关闭收托盘/最小化后，Lumen 的私有提交量（Commit size）仍约 **400 MB**，主要来自 `wgpu`/DX12 与显卡驱动/渲染栈的预留。这是虚拟提交与驱动保留，不等同于常驻物理内存；Task Manager 的“提交大小 / Commit size”仍会显示约 400 MB，这是预期行为。**不要**把“WS ≈ 3–4 MB”理解为“总内存只有 3–4 MB”或“私有内存降到了 3–4 MB”。
+- 工作集回收只是把暂时不用的页面换出/回收；重新打开窗口时 `wgpu` 会按需重新调入，WS 回升（可见窗口约 15–30 MB）。
 - 上述优化与测量针对 Windows `wgpu`/DX12 路径；Linux/macOS 使用视口隐藏回退（非 Windows 的 Win32 收托盘/工作集回收函数为空操作），未做等价性能测量。
 
 ## 命令行速查（高级用法）
@@ -528,7 +531,7 @@ enabled = false
 4. **状态查询（v0.2.1 修复中文系统权限误报）**：`lumen status` / `lumen status --json` 的 `autostart` 先检查计划任务（机制报告为“Windows 计划任务（登录时触发）”）。是否最高权限改为读取 `schtasks /Query /TN "Lumen Lighting Daemon" /XML` 输出中的 `<RunLevel>HighestAvailable</RunLevel>`（兼容 `<RunLevel>Highest</RunLevel>`），不再依赖本地化的 “Highest/最高” 文本，避免中文系统把最高权限任务误报为“普通权限”；最高权限的 `detail` 为“已安装，使用最高权限运行”，普通权限为“已安装，使用普通权限运行”。没有任务时再检查 HKCU Run（“Windows 当前用户启动项（HKCU Run）”，`detail` 为“已安装，普通权限（登录时启动到系统托盘）”）。设置页「开机自启」卡片与 CLI 共用同一判定；两者都不存在才显示未安装。
 5. **卸载**：`lumen uninstall` 会同时清理 HKCU Run 值（若存在）和同名计划任务（若存在），任何一步失败会汇总错误并提示以管理员身份重试；正常卸载保留配置、状态和日志。
 
-- 登录后启动的是**原生桌面界面进程**（`gui --minimized`），不是无界面 `daemon`：窗口正常创建后由首帧托盘工作线程切换为工具窗口并最小化，**只驻留托盘、不占任务栏**（实测 `ex=0x190`、iconic、WS≈3 MB），定时与托盘操作照常工作；从托盘打开后恢复 `WS_EX_APPWINDOW`（`0x40110`），之后再点关闭就是最小化到任务栏。
+- 登录后启动的是**原生桌面界面进程**（`gui --minimized`），不是无界面 `daemon`：窗口正常创建后由首帧托盘工作线程切换为工具窗口并最小化，**只驻留托盘、不占任务栏**（实测 `ex=0x190`、iconic、WS≈3 MB），定时与托盘操作照常工作；从托盘打开后恢复 `WS_EX_APPWINDOW`（`0x40110`），之后再点 × 仍收进托盘（回到工具窗口 `0x190`）。
 - 自启命令使用 `install` 时的 exe 与配置绝对路径；移动 exe 或配置后请重新 `install`。
 - 没有 `.bat` / `.ps1` 脚本，也没有登录前的 Windows 服务；任务/启动项都只在用户登录后触发。
 - 如果 OpenRGB 识别不到 USB 灯光设备：请确认 `lumen status --json` 中 `autostart.mechanism` 是否为 HKCU Run；若是，在**管理员终端**重新运行 `lumen install`（同一用户；已有配置可直接重跑 `install`，或再次带上 `--openrgb-path`）升级为最高权限任务。以管理员身份运行时请确认终端仍是同一登录用户。
@@ -560,9 +563,9 @@ enabled = false
 
 ### 窗口没有出现 / 只看到托盘图标 / 无法显示窗口
 
-- 正常关闭窗口（点右上角 ×）会**最小化到任务栏**（v0.2.2 起）：保留任务栏按钮与托盘图标、不退出；任务栏点击由系统还原，托盘左键/「显示 Lumen」/`lumen.exe open` 也会恢复。登录自启的 `gui --minimized` 才只驻留托盘、不占任务栏。
-- **重启后点关闭按钮无反应/窗口停住不消失（v0.2.2 修复）**：旧版关闭按钮=切工具窗口并收进托盘，依赖托盘工作线程用 `EnumWindows/GetWindowTextW` 查找本进程窗口；重启后由登录计划任务以 `gui --minimized` 启动再从托盘恢复时，工作线程调用 `find_window` 可能卡在窗口枚举，导致关闭/恢复信号得不到处理、窗口停止重绘但留在屏幕上。v0.2.2 把关闭按钮改为最小化到任务栏，并在首帧由 UI 线程通过 `raw_window_handle` 缓存 Win32 HWND 供工作线程共享，`worker_show` 不再枚举窗口，`enter_tray`/关闭投递/退出也优先复用缓存。隔离 Mock 调试结果见[性能与资源占用](#性能与资源占用)与[开发与测试](#开发与测试)。
-- `lumen install`、`lumen.exe start` 和登录自启按设计只驻留托盘（`gui --minimized`），不会自动弹窗；窗口仍会先正常创建，再在首帧由托盘工作线程切换工具窗口并最小化（不占任务栏）；需要窗口请点击托盘或 `lumen open`；从托盘打开后再关闭即最小化到任务栏。
+- 正常关闭窗口（点右上角 ×）会**收进系统托盘通知区**（v0.2.3）：窗口切为工具窗口并最小化，任务栏与 Alt+Tab 都不显示 Lumen，只在托盘通知区隐藏图标面板保留图标（Windows 11 默认在任务栏右下角 `^` 面板），进程继续后台运行、不退出。托盘左键/双击、托盘菜单「显示 Lumen」/`lumen.exe open` 会恢复窗口、任务栏按钮与 Alt+Tab。标题栏的“—”按钮才是普通最小化到任务栏（保留任务栏按钮/Alt+Tab）。
+- **重启后点关闭按钮无反应/窗口停住不消失（根因修复自 v0.2.2 保留至 v0.2.3）**：旧版关闭按钮=切工具窗口并收进托盘，依赖托盘工作线程用 `EnumWindows/GetWindowTextW` 查找本进程窗口；重启后由登录计划任务以 `gui --minimized` 启动再从托盘恢复时，工作线程调用 `find_window` 可能卡在窗口枚举，导致关闭/恢复信号得不到处理、窗口停止重绘但留在屏幕上。修复方式：首帧由 UI 线程通过 `raw_window_handle` 缓存 Win32 HWND 供工作线程共享，`enter_tray`/`worker_show`/`worker_close` 直接复用缓存句柄，不再从工作线程枚举窗口；v0.2.3 保留该修复，并把关闭按钮改回正确的“收进系统托盘通知区”。隔离 Mock 调试结果见[性能与资源占用](#性能与资源占用)与[开发与测试](#开发与测试)。
+- `lumen install`、`lumen.exe start` 和登录自启按设计只驻留托盘（`gui --minimized`），不会自动弹窗；窗口仍会先正常创建，再在首帧由托盘工作线程切换工具窗口并最小化（不占任务栏）；需要窗口请点击托盘或 `lumen open`。从托盘打开后再点 ×，窗口又收进托盘通知区（不是普通最小化到任务栏；普通最小化请点标题栏“—”）。
 - 若命令报“已有一个无界面 Lumen 守护进程在运行，无法显示桌面窗口”或 `POST /api/gui/show` 返回 `409`：说明后台是用 `lumen daemon` 启动的无界面进程。先 `lumen.exe stop`，再直接运行 `lumen.exe` 或 `lumen.exe open`。
 - 若当前源码目录下的程序写入 `%APPDATA%`/注册表被拒绝或窗口启动失败：把 `lumen.exe` 复制到 `%LOCALAPPDATA%\Programs\Lumen\lumen.exe` 等 LocalAppData 位置，并从那里运行与安装。
 - 托盘创建失败时 `gui --minimized` 会回退为显示窗口，避免程序完全不可见；可查看 `daemon.log` 是否有启动错误。
@@ -677,13 +680,13 @@ cargo build --release
 
 - **单元测试（当前 66 个，全部通过）**：定时引擎（含 `targets` 匹配/校验、按设备取最近适用规则）、配置（默认只接管机箱六类、`include`/`include_kinds`/`exclude` 与单设备 `enabled` 覆盖、`device_settings` 校验与 TOML 往返）、核心状态机（真实到点与规则编辑不清除手动接管、定向规则只影响匹配设备、部分亮部分灭时手动指令统一覆盖全部受接管设备、`update_schedule_at` 编辑规则/重名排除自身/改 targets 后立即同步、逐台接管/自定义/保持熄灭与持久化、只重建后端对象不重启 OpenRGB、空文件忽略、两次相同哈希才热重载等）、OpenRGB 线协议（含 v0.2.1 新增 `already_active_direct_without_brightness_skips_redundant_mode_write`：控制器 `active_mode` 已在无亮度字段的 Direct 时跳过 `UpdateMode`，带亮度字段仍发送；Fake OpenRGB 默认 `active_mode=0` 以覆盖首次切换路径）、OpenRGB 托管退避、Mock 后端（默认 2/3 台、72 LED 与内存条自定义方案）、本地 API 请求守卫、自启命令行/状态（含从任务 XML 判断最高权限）、HTTP 客户端解析、GuiSignals 等。
 - **OpenRGB 线协议**：用内置的 **Fake OpenRGB server**（监听真实 TCP 端口的测试替身；v0.2.1 起默认 `active_mode=0`，以覆盖首次切换到 Direct 的路径）自动测试帧格式、协议协商、控制器/模式解析（含 `active_mode`）、Direct 选择、亮度处理、逐灯写入、全黑熄灭、无 Direct 时的报错与不产生半套写入等。v0.2.1 新增测试验证：控制器已处于目标 Direct 且该模式无亮度字段时，`apply` 跳过 `UpdateMode`、只写 LED；存在亮度字段时仍发送 `UpdateMode`。
-- **集成测试（当前 7 个，`tests/e2e.rs`；v0.2.2 上全部通过）**：前 6 个以 **无界面 `lumen daemon`** 在随机端口 + 临时 `--config` 下运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、schedule CRUD 及在线/离线路径、配置热重载与坏配置/空文件/恢复、HTTP 端点与校验（含无界面模式下 `/api/gui/show` 返回 409）、stop 清理等；第 7 个用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式下 `/api/gui/show` 一次性显示信号、Host/Origin 跨站防护、以及 `/api/shutdown` 后后台线程自行退出并释放端口。为避免修改真实系统，集成测试**不调用 `install`/`uninstall`，不创建窗口，也不进行真实硬件操作**。
+- **集成测试（当前 7 个，`tests/e2e.rs`；v0.2.3 上全部通过）**：前 6 个以 **无界面 `lumen daemon`** 在随机端口 + 临时 `--config` 下运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、schedule CRUD 及在线/离线路径、配置热重载与坏配置/空文件/恢复、HTTP 端点与校验（含无界面模式下 `/api/gui/show` 返回 409）、stop 清理等；第 7 个用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式下 `/api/gui/show` 一次性显示信号、Host/Origin 跨站防护、以及 `/api/shutdown` 后后台线程自行退出并释放端口。为避免修改真实系统，集成测试**不调用 `install`/`uninstall`，不创建窗口，也不进行真实硬件操作**。
 - **验证边界**：
   - OpenRGB 线协议既有内置 Fake OpenRGB server 自动测试，也在当前真实部署环境完成了真实 OpenRGB 托管、主板/显卡/内存写入与机箱 ARGB 灯区修复验证（见下）；**其它 OpenRGB 版本、其它主板/机箱/内存条与更多真实 RGB 硬件的完整兼容性未验证**。
   - **真实部署环境已验证的事实（v0.2.1 实机部署）**：当前为两条 RGB DDR5 内存条，OpenRGB 1.1 便携版位于 `%LOCALAPPDATA%\Programs\OpenRGB\OpenRGB.exe`，由 Lumen 以管理员权限自动托管 `OpenRGB.exe --server`（不带 `--no-gui`）稳定运行。安装 PawnIO 2.2.0 并重启 OpenRGB 后共枚举 **6 台设备**：主板、独立显卡、两条 `ENE DRAM` 内存（每条 8 颗 LED）、键盘、手柄。默认六类策略仍只接管主板；用户已通过设备页真实点击打开显卡接管并在重启后保留配置，同时 `[[backend.device_settings]]` 写入 `key = "ENE DRAM"`、`enabled = true`、`mode = "inherit"`，同一 key 同时接管两条同名内存条。**v0.2.1 实际部署运行结果**：`version=0.2.1`、`on=true`、`mode=auto`、`in_sync=true`；启动约 12 秒时已发现并选中 **4/4 台**（主板 + 独立显卡 + 两条 ENE DRAM），共 **321 颗 LED**（主板 301 + 显卡 4 + 内存 16），均 `scheme=inherit`，当前全局颜色 `#B2E6F7`、亮度按用户设置为 **100%**；键盘和手柄随后热插拔发现，仍未接管（最终枚举 6 台、选中 4 台）。此前已用 `lumen off` / `lumen auto` 验证真实写入路径；主板三个 `Addressable RGB Header` 灯区原被 OpenRGB 报告为 0 颗 LED，经 OpenRGB ResizeZone 各设为 100 后主板为 301 颗（1+100+100+100），`lumen off` 写入全黑后用户确认机箱灯正常熄灭，且 OpenRGB 重启后灯区长度保持 100/100/100。已用隔离无界面测试实例连接真实 OpenRGB，对真实主板应用独立自定义方案 `#FF8800 · 60%` 并成功同步（`scheme=custom, scheme_color=#FF8800, scheme_brightness=60, in_sync=true`），随后恢复全局；当前正式实例为 `#B2E6F7`、亮度 100%。正式实例本地 API（v0.2.0 实测）已验证 POST 新增定向 `ENE DRAM` 规则（`targets`/`targets_label` 正确）、PUT 编辑已有规则（改名/时间/星期/启停/多 targets）成功、DELETE 删除后恢复原 2 条规则且 `in_sync=true`（测试规则已清理、无残留）。**闪烁修复口径**：周期性重写/重复模式切换的修复代码与单测已通过并部署到 v0.2.1，实际观感是否完全消除仍待用户实机确认，不写成已验证“不再闪”。**尚未验证**其它内存品牌/型号、键盘/手柄接管写入、显卡独立自定义方案、设置页按钮的真实鼠标点击、其它 OpenRGB 版本/硬件；更广泛的真实鼠标逐项点击尚未由我方自动化完成（调色盘/规则编辑/多选/设置页布局已由 native-ui 在隔离 Mock 验证）。
   - **Windows 计划任务 / Linux systemd 的验证边界**：自动化测试不调用 `install`/`uninstall`。正式安装的计划任务为 `Lumen Lighting Daemon`（`State=Ready`、`Principal.RunLevel=Highest`，动作 `lumen.exe --config ... gui --minimized`），HKCU Run 中无 `Lumen` 值（旧值已自动移除）。**v0.2.1 实际部署后 `lumen status` 的自启行实测显示** `Windows 计划任务（登录时触发） · 已安装，使用最高权限运行`，证明读取任务 XML `<RunLevel>HighestAvailable</RunLevel>` 的权限判定修复生效；设置页将显示最高权限。但**登录后的实际自动触发仍未通过注销/重登实测**；Linux systemd 用户服务未在实机验证。
   - **HKCU Run 回退路径已在 LocalAppData 副本上人工烟测通过**（普通权限写入启动项、登录后静默驻留托盘）；这不等于所有机器/策略下均可用。
-  - **原生 GUI / 托盘已实机验证的事实**：窗口正常启动，`docs/screenshot-native.png` 保留为真实 OpenRGB 后端示意图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台；截图为旧版四页面导航，不是临时 v0.1.0 文案构建的截图）；窗口、中文字体与五个页面的基础布局正常。**v0.2.2 关闭窗口与窗口句柄修复（隔离 Mock 实例调试实测）**：正常 `gui` 启动 → `WM_CLOSE`（点 X）后 `iconic=True`、扩展样式 `0x40110`（保留 APPWINDOW/任务栏按钮与托盘图标）、WS≈3.2 MB、CPU≈0 s/2 s → `lumen open` 恢复 `iconic=False`、标题正常、`ex=0x40110` → 再次关闭又最小化 → `lumen stop` 后进程退出（alive=False）。`gui --minimized` 启动：`iconic=True`、`ex=0x190`（托盘工具窗口）、WS≈3 MB；`open` 后 `ex=0x40110` 正常显示；再关闭 `iconic=True`、`ex=0x40110`；`stop` 后退出。关闭/恢复/退出不再依赖从工作线程枚举最小化窗口；实际鼠标点击与重启后用户体验仍以实机为准。窗口最小化时暂停约 250 ms 定时重绘，关闭/托盘后约 120 ms 回收工作集。`/api/gui/show`、`lumen open`、最小化状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页的验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与“应用方案/取消”布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为演示/测试数据）；真实 OpenRGB 下逐台接管与独立方案的底层 Core/配置/应用链路由 66 个单元测试、上述真实主板自定义方案测试，以及通过界面真实点击打开独立显卡接管并在重启后保留配置、与主板一起按全局颜色点亮验证。**v0.2.0 新增界面（沿用至 v0.2.2）**：HSV 调色盘（色轮/明度/实时 HEX 预览/收起不绘制）、规则编辑按钮、多选适用设备选择器与离线/未知 target 保留已集成到最终 `src/gui.rs`；native-ui 在隔离 Mock 实例验证了这些新界面的布局与交互（临时构建截图显示 v0.1.0 文案，不作为正式截图引用），真实 GUI 用户确认 ARGB 关灯正常。**v0.2.1 设置页**：第 5 个导航项「设置」（齿轮图标）含「开机自启」与「运行环境」两张卡片；布局及“已启用/未启用”两种样式由 native-ui 在隔离 Mock 实例截图验证（`target/gui-settings-nu-1.png` 等为临时验证截图，不作为正式发布截图引用）。**设置页「启用开机自启 / 关闭开机自启」按钮的真实鼠标点击尚未实测**；底层 service 安装/卸载与 CLI 先前已烟测，v0.2.1 实机 `lumen status` 已验证最高权限显示，设置页将显示最高权限。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（v0.2.2 关闭/恢复/退出流程通过隔离 Mock 的 `WM_CLOSE`/`lumen open`/`lumen stop` 调试实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
+  - **原生 GUI / 托盘已实机验证的事实**：窗口正常启动，`docs/screenshot-native.png` 保留为真实 OpenRGB 后端示意图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台；截图为旧版四页面导航，不是临时 v0.1.0 文案构建的截图）；窗口、中文字体与五个页面的基础布局正常。**v0.2.3 关闭收托盘与窗口句柄修复（隔离 Mock 调试实测）**：正常 `gui` 启动 → `initial visible=True iconic=False ex=0x40110` → `WM_CLOSE`（点 ×）后 `alive=True iconic=True visible=True ex=0x190`（`WS_EX_TOOLWINDOW`、无 `WS_EX_APPWINDOW`；不在任务栏/Alt+Tab）、WS≈3.9 MB、CPU≈0 s/2 s → `lumen open` 恢复 `iconic=False`、`ex=0x40110`、标题正常 → 再次 `WM_CLOSE` 又回到 `iconic=True`、`ex=0x190` → `lumen stop` 后进程退出（`alive=False`）。`gui --minimized` 启动：`iconic=True`、`ex=0x190`（托盘工具窗口）、WS≈3 MB；`open` 后 `ex=0x40110` 正常显示；再关闭回到 `iconic=True`、`ex=0x190`；`stop` 后退出。标题栏“—”按钮是系统普通最小化到任务栏（保留任务栏按钮/Alt+Tab），与 × 收托盘不同。工作线程通过首帧缓存 HWND（`raw-window-handle` 0.6）操作原生窗口，不再枚举最小化窗口；实际鼠标点击与重启后用户体验仍以实机为准。最小化/托盘时暂停约 250 ms 定时重绘，关闭收托盘后约 120 ms 回收工作集。`/api/gui/show`、`lumen open`、托盘隐藏状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与“应用方案/取消”布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为演示/测试数据）；真实 OpenRGB 下逐台接管与独立方案的底层 Core/配置/应用链路由 66 个单元测试、上述真实主板自定义方案测试，以及通过界面真实点击打开独立显卡接管并在重启后保留配置、与主板一起按全局颜色点亮验证。**v0.2.0 新增界面（沿用至 v0.2.3）**：HSV 调色盘（色轮/明度/实时 HEX 预览/收起不绘制）、规则编辑按钮、多选适用设备选择器与离线/未知 target 保留已集成到最终 `src/gui.rs`；native-ui 在隔离 Mock 实例验证了这些新界面的布局与交互（临时构建截图显示 v0.1.0 文案，不作为正式截图引用），真实 GUI 用户确认 ARGB 关灯正常。**v0.2.1 设置页**：第 5 个导航项「设置」（齿轮图标）含「开机自启」与「运行环境」两张卡片；布局及“已启用/未启用”两种样式由 native-ui 在隔离 Mock 实例截图验证（`target/gui-settings-nu-1.png` 等为临时验证截图，不作为正式发布截图引用）。**设置页「启用开机自启 / 关闭开机自启」按钮的真实鼠标点击尚未实测**；底层 service 安装/卸载与 CLI 先前已烟测，v0.2.1 实机 `lumen status` 已验证最高权限显示，设置页将显示最高权限。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（v0.2.3 关闭/恢复/退出流程通过隔离 Mock 的 `WM_CLOSE`/`lumen open`/`lumen stop` 调试实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
 
 ## 当前限制与许可
 
@@ -694,4 +697,4 @@ cargo build --release
 - 仅内置 OpenRGB 后端（真实硬件）和 Mock 后端（演示）；远程 OpenRGB 不托管；Lumen 不安装 OpenRGB/驱动。
 - 退出或卸载 Lumen 后由 Lumen 拉起的 OpenRGB 可能仍在后台运行，需要时请手动退出；卸载不会删除配置、日志、状态或 exe。
 - 原生界面仅提供桌面窗口 + 系统托盘，不提供远程访问或移动端控制；`lumen daemon` 只是无界面高级/测试模式。
-- 版本 `0.2.2`，采用 **MIT License**（见 [LICENSE](LICENSE)）。当前真实部署（v0.2.1 实机实测）已验证 OpenRGB 1.1 托管、6 台设备枚举（主板、独立显卡、两条 ENE DRAM、键盘、手柄）、默认仅接管主板、界面接管独立显卡并重启保留、同名 ENE DRAM 同时接管、启动约 12 秒时 4/4 台共 321 颗 LED 真实写入（`on=true`、`mode=auto`、`in_sync=true`、`#B2E6F7`、亮度 100%）、正式实例本地 API 的 POST/PUT/DELETE 定向规则编辑与清理（v0.2.0 实测）、主板真实自定义方案、ARGB 灯区 ResizeZone 后的 301 颗 LED 全黑与机箱灯熄灭、CLI status 最高权限显示，以及最小化后的 CPU/工作集优化；调色盘/规则编辑/多选及设置页布局已由 native-ui 隔离 Mock 验证。**v0.2.2 修复重启后关闭无响应**：关闭按钮改为最小化到任务栏（保留任务栏与托盘图标）、首帧缓存 HWND 避免工作线程枚举窗口阻塞；关闭→任务栏最小化→`lumen open` 恢复→再关闭→`lumen stop` 退出已在隔离 Mock 调试实测，实际鼠标点击与重启后用户体验仍以实机为准。**闪烁修复已部署，但实际机箱观感是否完全消除仍待用户确认**；**尚未验证**设置页按钮的真实鼠标点击、其它硬件/内存兼容性、键盘/手柄接管写入、显卡独立自定义方案、我们的自动化逐项鼠标交互、注销重登后计划任务自动触发与 Linux systemd 安装。请先在演示模式确认定向规则、设备方案与调色盘，再在目标机器上逐步验证。
+- 版本 `0.2.3`，采用 **MIT License**（见 [LICENSE](LICENSE)）。当前真实部署（v0.2.1 实机实测）已验证 OpenRGB 1.1 托管、6 台设备枚举（主板、独立显卡、两条 ENE DRAM、键盘、手柄）、默认仅接管主板、界面接管独立显卡并重启保留、同名 ENE DRAM 同时接管、启动约 12 秒时 4/4 台共 321 颗 LED 真实写入（`on=true`、`mode=auto`、`in_sync=true`、`#B2E6F7`、亮度 100%）、正式实例本地 API 的 POST/PUT/DELETE 定向规则编辑与清理（v0.2.0 实测）、主板真实自定义方案、ARGB 灯区 ResizeZone 后的 301 颗 LED 全黑与机箱灯熄灭、CLI status 最高权限显示，以及收托盘后的 CPU/工作集优化；调色盘/规则编辑/多选及设置页布局已由 native-ui 隔离 Mock 验证。**v0.2.3 修正关闭按钮语义**：右上角 × 收进系统托盘通知区（隐藏图标面板），任务栏与 Alt+Tab 不显示；标题栏“—”才是普通最小化到任务栏；保留 v0.2.2 的 HWND 缓存根因修复。关闭→托盘（`ex=0x190`、WS≈3.9 MB、CPU 0 s/2 s）→`lumen open` 恢复（`ex=0x40110`）→再关闭→`lumen stop` 退出已在隔离 Mock 调试实测；实际鼠标点击与重启后用户体验仍以实机为准。**闪烁修复已部署，但实际机箱观感是否完全消除仍待用户确认**；**尚未验证**设置页按钮的真实鼠标点击、其它硬件/内存兼容性、键盘/手柄接管写入、显卡独立自定义方案、我们的自动化逐项鼠标交互、注销重登后计划任务自动触发与 Linux systemd 安装。请先在演示模式确认定向规则、设备方案与调色盘，再在目标机器上逐步验证。

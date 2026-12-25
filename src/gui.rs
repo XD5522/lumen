@@ -3,7 +3,7 @@
 //! 设计要点：
 //! - 完全原生窗口，不启动浏览器、不使用 WebView/HTML；直接读写与 300ms 调度线程共享的 Arc<Mutex<Core>>。
 //! - 所有对 Core 的访问都在锁内完成并立即释放；界面只持有克隆出来的只读 Snapshot。
-//! - 关闭窗口 = 最小化到任务栏并继续后台运行（保留任务栏按钮，托盘图标也保留）；只有托盘「退出」或 GuiSignals::quit_requested() 才真正退出。
+//! - 关闭窗口 X = 收进系统托盘通知区（任务栏和 Alt+Tab 都不再显示，托盘图标保留）；任务栏「—」按钮 = 普通最小化；只有托盘「退出」或 GuiSignals::quit_requested() 才真正退出。
 //! - 托盘菜单/图标事件与 GuiSignals 由后台线程轮询处理；即使窗口隐藏后不再重绘，托盘操作仍然生效。
 //! - 后端切换/刷新等可能耗时数秒的操作放到后台线程，期间界面保持响应（不阻塞等 Core 锁）。
 
@@ -841,7 +841,6 @@ fn spawn_tray_worker(
     dirty: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     hide_request: Arc<AtomicBool>,
-    trim_request: Arc<AtomicBool>,
     hwnd_cache: Arc<Mutex<Option<isize>>>,
 ) -> Option<JoinHandle<()>> {
     let spawned = std::thread::Builder::new().name("lumen-tray-worker".into()).spawn(move || {
@@ -868,11 +867,6 @@ fn spawn_tray_worker(
             }
             drop(guard);
             // 等窗口最小化/样式切换的消息处理完后回收工作集，保持托盘常驻时低物理内存。
-            std::thread::sleep(Duration::from_millis(120));
-            win32::trim_working_set();
-        }
-        // 关闭按钮改为最小化到任务栏后，仍在最小化后回收工作集（托盘/任务栏恢复时 wgpu 按需重新调入）。
-        if trim_request.swap(false, Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(120));
             win32::trim_working_set();
         }
@@ -2118,8 +2112,6 @@ struct LumenApp {
     visible_flag: Arc<AtomicBool>,
     /// 请求托盘工作线程把窗口收进托盘（不能在 UI 线程直接操作原生窗口）。
     hide_request: Arc<AtomicBool>,
-    /// 请求托盘工作线程在窗口最小化到任务栏后回收工作集，保持低物理内存占用。
-    trim_request: Arc<AtomicBool>,
     /// 首帧在 UI 线程获取并缓存的原生窗口句柄；托盘工作线程恢复/退出时直接复用，避免跨线程枚举窗口。
     hwnd_cache: Arc<Mutex<Option<isize>>>,
     egui_ctx: egui::Context,
@@ -2196,7 +2188,6 @@ impl LumenApp {
         // 只有「以最小化启动且托盘可用」时窗口初始才是隐藏的；托盘不可用必须显示窗口。
         let visible_flag = Arc::new(AtomicBool::new(!minimized || tray.is_none()));
         let hide_request = Arc::new(AtomicBool::new(false));
-        let trim_request = Arc::new(AtomicBool::new(false));
         let hwnd_cache = Arc::new(Mutex::new(None::<isize>));
         let busy = Arc::new(AtomicBool::new(false));
         let (task_tx, task_rx) = mpsc::channel::<Result<String, String>>();
@@ -2209,7 +2200,6 @@ impl LumenApp {
             dirty.clone(),
             visible_flag.clone(),
             hide_request.clone(),
-            trim_request.clone(),
             hwnd_cache.clone(),
         );
 
@@ -2228,7 +2218,6 @@ impl LumenApp {
             dirty,
             visible_flag,
             hide_request,
-            trim_request,
             hwnd_cache,
             egui_ctx: cc.egui_ctx.clone(),
             task_tx,
@@ -2293,13 +2282,15 @@ impl LumenApp {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                // 关闭按钮 = 最小化到任务栏并继续后台运行（保留任务栏按钮和托盘图标）；只有托盘「退出」/API shutdown 才真正退出。
-                // 不能用“切工具窗口 + 收进托盘”的方式：重启后从托盘恢复再关闭会出现窗口停住不消失的问题。
+                // 关闭按钮 X = 收进系统托盘通知区（隐藏图标溢出区）：切工具窗口 + 最小化，
+                // 任务栏按钮消失且 Alt+Tab 切不到；进程与托盘继续运行。任务栏的“—”最小化按钮仍是普通最小化到任务栏。
+                // 只有托盘「退出」/API shutdown 才真正退出。
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                self.visible_flag.store(true, Ordering::SeqCst);
-                self.trim_request.store(true, Ordering::SeqCst);
-                self.hidden_to_tray = false;
+                self.hide_request.store(true, Ordering::SeqCst);
+                #[cfg(not(target_os = "windows"))]
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.visible_flag.store(false, Ordering::SeqCst);
+                self.hidden_to_tray = true;
                 self.brightness_draft = None;
                 self.confirm_mock = false;
             }
