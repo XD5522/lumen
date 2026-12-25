@@ -75,7 +75,7 @@ fn router(state: AppState) -> Router {
         .route("/api/reload", post(reload))
         .route("/api/gui/show", post(gui_show))
         .route("/api/schedules", post(add_schedule))
-        .route("/api/schedules/{index}", axum::routing::patch(patch_schedule).delete(delete_schedule))
+        .route("/api/schedules/{index}", axum::routing::patch(patch_schedule).put(update_schedule).delete(delete_schedule))
         .route("/api/shutdown", post(shutdown))
         .with_state(state)
 }
@@ -178,6 +178,18 @@ async fn patch_schedule(
     let enabled = body.get("enabled").and_then(Value::as_bool).ok_or_else(|| ApiError::bad("缺少布尔字段 enabled"))?;
     let mut core = lock_core(&state.core);
     core.set_schedule_enabled_at(index, enabled, Local::now()).map_err(ApiError::from_core)?;
+    Ok(Json(core.status_json(Local::now())))
+}
+
+async fn update_schedule(
+    State(state): State<AppState>,
+    AxumPath(index): AxumPath<usize>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let draft: ScheduleDraft = serde_json::from_value(body)
+        .map_err(|e| ApiError::bad(format!("定时规则参数无效：{e}")))?;
+    let mut core = lock_core(&state.core);
+    core.update_schedule_at(index, draft, Local::now()).map_err(ApiError::from_core)?;
     Ok(Json(core.status_json(Local::now())))
 }
 

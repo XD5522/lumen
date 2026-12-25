@@ -352,7 +352,7 @@ impl Config {
         }
         let mut seen: Vec<String> = Vec::new();
         for (i, s) in self.schedules.iter().enumerate() {
-            let normalized = build_schedule(&s.name, s.action, &s.at, &s.days, s.enabled)
+            let normalized = build_schedule(&s.name, s.action, &s.at, &s.days, s.enabled, &s.targets)
                 .map_err(|e| format!("第 {} 条定时规则无效：{e}", i + 1))?;
             if normalized.name.chars().count() > 40 {
                 return Err(format!("第 {} 条定时规则名称过长", i + 1));
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn schedule_serialization_uses_short_day_names() {
-        let s = build_schedule("晚安", Action::Off, "23:30", &[Day::Mon, Day::Sun], true).unwrap();
+        let s = build_schedule("晚安", Action::Off, "23:30", &[Day::Mon, Day::Sun], true, &[]).unwrap();
         let text = toml::to_string(&s).unwrap();
         assert!(text.contains("action = \"off\""));
         assert!(text.contains("days = [\"mon\", \"sun\"]"));

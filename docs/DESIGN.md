@@ -1,6 +1,6 @@
 # Lumen 设计说明（原生桌面窗口 + 系统托盘版）
 
-> 对应版本：`0.1.0`（以 `Cargo.toml` 与 `src/` 实际实现为准）。Lumen 的主界面是原生桌面窗口与系统托盘，不是网页应用；本文描述当前实现，不把规划中的能力写成已有功能。
+> 对应版本：`0.2.0`（以 `Cargo.toml` 与 `src/` 实际实现为准）。Lumen 的主界面是原生桌面窗口与系统托盘，不是网页应用；本文描述当前实现，不把规划中的能力写成已有功能。
 
 ## 1. 总览与进程模型
 
@@ -87,15 +87,18 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 
 - 左侧「实际灯光状态」卡：自绘灯光光晕预览（点亮时按亮度/颜色变化，熄灭时显示灰色电源图案）、状态标题「灯光已点亮/已熄灭」、亮度与颜色、模式徽章（自动模式/手动接管）与同步徽章（已同步/同步中…/后端未连接）。下方是 ToggleSwitch「点亮灯光」（操作 `set_power_at`，反映 `desired_on`），手动接管时出现「恢复自动」按钮（`clear_override_at`），右侧提示自动或手动状态。
 - 左侧「亮度」卡：1–100 滑条，松开/点击结束时才提交 `set_brightness_at`；这是**全局亮度**，只影响方案为「跟随全局」的接管设备，不覆盖自定义设备。灯光熄灭时显示 InfoBar 提示修改将在下次点亮生效。
-- 左侧「颜色」卡：9 个预设色块（蓝 `#005FB8`、青 `#00B7C3`、绿 `#00CC6A`、琥珀 `#FFB900`、橙 `#FF7A00`、红 `#E81123`、玫红 `#E3008C`、紫 `#8764B8`、暖白 `#FFE9C7`，提示文字带名称与色值），点击即 `set_color_at`；下方「自定义」输入框接受 `#RRGGBB`（`#` 可省）并可用「应用」或回车提交，格式错误在卡内显示错误 InfoBar。这里设置的是**全局颜色**，只影响「跟随全局」的接管设备。
-- 右侧「下次定时」卡：下一次触发的时间、点亮/熄灭徽章与规则名、中文日期与倒计时；无启用规则时显示「默认点亮」与「去添加规则」。
-- 右侧「规则预览」卡：列出前 4 条规则（时间、动作色点、名称、下一条/已停用标签），点击行或「查看全部」进入定时页；超过 4 条有提示。
+- 左侧「颜色」卡：9 个预设色块（蓝 `#005FB8`、青 `#00B7C3`、绿 `#00CC6A`、琥珀 `#FFB900`、橙 `#FF7A00`、红 `#E81123`、玫红 `#E3008C`、紫 `#8764B8`、暖白 `#FFE9C7`，提示文字带名称与色值），点击即 `set_color_at`；下方「自定义」输入框接受 `#RRGGBB`（`#` 可省）并可用「应用」或回车提交，格式错误在卡内显示错误 InfoBar。这里设置的是**全局颜色**，只影响「跟随全局」的接管设备。标题右侧有「调色盘/收起调色盘」按钮（图标 `Palette`）：展开时初始化 `color_wheel: WheelState`（合法输入框优先，否则当前全局色、再否则 `#4FC3F7`），显示自绘 HSV 色轮 + 明度 V 滑条 + 当前取色预览/HEX/HSV 读数；拖动只更新 `color_wheel`、`color_input` 与预览，不写 Core，需点「应用」或回车提交；收起时 `color_wheel_open=false`，`color_wheel_panel` 不执行、不产生绘制网格。
+- 右侧「下次定时」卡：下一次触发的时间、点亮/熄灭徽章与规则名、中文日期、倒计时与「适用设备：<targets_label>」；无启用规则时显示「默认点亮」与「去添加规则」。
+- 右侧「规则预览」卡：列出前 4 条规则（时间、动作色点、名称、下一条/已停用标签；悬停显示规则名、星期、动作与适用范围），点击行或「查看全部」进入定时页；超过 4 条有提示。
 - 右侧「运行环境」卡：后端标签与演示/真实、端点、接管设备数/总设备数/受控 LED 数、运行时长、本地 API `127.0.0.1:<port>`。
 
-**定时页**：
+**定时页（新增/编辑规则、适用设备多选）**：
 
-- 左侧「定时规则」卡：规则列表（时间、名称、点亮/熄灭徽章、重复星期、“下一条”标签；下一条高亮）。每条规则右侧有 ToggleSwitch（启用/停用，`set_schedule_enabled_at`）和垃圾桶按钮（删除，`remove_schedule_at`）。当前 UI 只支持新增、启停、删除，不提供原地编辑已有规则，也没有排序按钮。
-- 右侧「添加规则」卡：名称输入框（最多 40 字符，占位“例如：晚安熄灯”）、动作分段按钮（点亮/熄灭）、24 小时制时间文本框（`HH:MM` 校验）、七个星期选择块（一 至 日）与快捷「每天 / 工作日 / 周末」、「添加后立即启用」ToggleSwitch、错误 InfoBar、「添加规则」主按钮（名称/时间框回车也可提交）。提交调用 `add_schedule_at`，成功后清空名称并刷新列表。
+- 左侧「定时规则」卡：规则列表（时间、名称、点亮/熄灭徽章、重复星期、下一条/编辑中标签；下一条与编辑中的规则高亮）。每条规则下方有「适用」+ `targets_label` 摘要（过长截断，悬停显示完整范围），右侧有 ToggleSwitch（启用/停用，`set_schedule_enabled_at`）、铅笔编辑按钮（悬停“编辑规则”，调用 `start_edit_schedule`）与垃圾桶（删除，`remove_schedule_at`）。仍不提供规则排序。
+- 右侧表单在新增与编辑之间切换：新增标题「添加规则」、启用开关文案「添加后立即启用」、主按钮「添加规则」；编辑时回填该规则的 `name/action/at/days/enabled/targets`，标题「编辑规则」，显示“正在编辑「…」”与提示“修改后点击「保存修改」立即生效；编辑规则不会重置当前的手动接管状态。”，主按钮变为「保存修改」（带确认图标），并出现「取消编辑」。
+- 表单字段：名称（最多 40 字符，占位“例如：晚安熄灯”）、动作分段（点亮/熄灭）、24 小时制时间文本框（`HH:MM` 校验）、七个星期选择块（一 至 日）与快捷「每天 / 工作日 / 周末」，以及「适用设备」选择区。
+- **适用设备选择区**：顶部说明“‘全部设备’作用于所有受接管灯光（含之后新接管的设备）；也可以只指定一台或几台。”可滚动选项列表首项为“全部设备 · 所有受接管灯光”；随后按设备名称忽略大小写去重，列出快照中设备“名称 · 类别”，未接管设备标注“（未接管）”。点击行为由 `toggle_schedule_target` 实现：当前 targets 为空（全部）时点击某台设备 → 只选中该设备；已有选择时点击 → 加选/取消该设备；取消最后一个后自动清空 targets 回到“全部设备”。把“全部设备”勾回会清空 targets。已保存但当前快照中不存在的 target（离线设备、手工/CLI 写入的通配符或旧设备名）会以警示行“指定：…（当前未发现，点击移除）”保留在列表中，点击才移除；提交前不对其做设备名解析，原样写回。下方摘要显示“当前选择：全部设备”或“当前选择：N 台（<targets_label>）”。
+- 提交 `submit_schedule`：名称去空白非空、`valid_hhmm` 时间校验、至少一个重复星期；`targets` 去空白、忽略大小写去重，超过 64 项显示错误；构造 `ScheduleDraft`。新增调用 `add_schedule_at`，编辑调用 `update_schedule_at(index, draft, now)`（重名校验排除自身）；成功则重置表单/退出编辑态并提示“已添加/已保存定时… · 适用：…”，失败保留输入并在表单错误 InfoBar 显示。编辑中的规则若列表索引因删除等变化，`reconcile_schedule_edit` 按规则名重新定位下标；规则已不存在时退出编辑态并提示。
 
 **设备页（逐台接管与独立灯光方案）**：
 
@@ -107,8 +110,8 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
   - **未纳入设备**：图标、名称、`厂商 · 类别 · N 颗 LED`、右侧「接管」ToggleSwitch 与「未纳入」徽章，下方提示“未纳入接管：Lumen 不会向这台设备写入灯光。打开右侧「接管」即可将它纳入，并能为它单独设置方案。”关闭接管只会停止写入，不会替设备写黑。
   - **已接管设备**：显示「已接管」徽章；分隔线下是「灯光方案」分段按钮「跟随全局 / 自定义 / 保持熄灭」与“当前生效：…”摘要（跟随全局显示全局色值与亮度；自定义显示该设备色值与亮度；保持熄灭显示说明）。
     - 点击「跟随全局」或「保持熄灭」会立即启动后台任务调用 `set_device_scheme_at(name, mode, None, None, now)`；成功后清除该设备草稿并按 Core 重建。
-    - 点击「自定义」只切换本地草稿的 `selected_mode`，不会立即写 Core；下方展开自定义编辑器：9 个颜色预设色块、`#RRGGBB` 输入框与颜色预览方块、「应用方案」主按钮（当前生效方案不是自定义时还有「取消」）、1–100 亮度滑块（标明“只作用于这台设备”）与错误 InfoBar。未应用前显示警告“自定义方案尚未应用：选好颜色与亮度后点击「应用方案」，这台设备才会切换到自定义方案。”点击「应用方案」会校验 `#RRGGBB` 并启动后台任务调用 `set_device_scheme_at(name, Custom, Some(hex), Some(brightness), now)`；成功后提示“已应用自定义方案：#XXXXXX · N%”。
-  - **草稿同步**：`DeviceDraft` 按设备名保存 `selected_mode`、颜色文本、亮度、`dirty`、最近同步 seed 与错误；`sync_device_drafts` 只为当前已接管设备保留草稿，未编辑（`!dirty`）的草稿随 Core 最新状态更新，正在编辑或待应用的草稿不会被 220 ms 轮询覆盖；设备取消接管后其草稿被移除。后台任务成功时 `poll_task` 移除 `pending_device` 对应草稿并按 Core 重建；失败时保留草稿与错误信息以便修正重试。
+    - 点击「自定义」只切换本地草稿的 `selected_mode`，不会立即写 Core；下方展开自定义编辑器：9 个颜色预设色块、`#RRGGBB` 输入框与颜色预览方块、**「调色盘 / 收起调色盘」按钮**（`draft.wheel_open`；展开时 `color_wheel_panel` 用 `draft.wheel` 自绘 HSV 色轮 + 明度 V 滑条 + 预览/HEX/HSV 读数，拖动只更新草稿并置 `dirty=true`）、「应用方案」主按钮（当前生效方案不是自定义时还有「取消」）、1–100 亮度滑块（标明“只作用于这台设备”）与错误 InfoBar。未应用前显示警告“自定义方案尚未应用：选好颜色和亮度后点击「应用方案」，这台设备才会切换到自定义方案。”点击「应用方案」会校验 `#RRGGBB` 并启动后台任务调用 `set_device_scheme_at(name, Custom, Some(hex), Some(brightness), now)`；成功后提示“已应用自定义方案：#XXXXXX · N%”。
+  - **草稿同步**：`DeviceDraft` 按设备名保存 `selected_mode`、颜色文本、亮度、`dirty`、最近同步 seed、错误以及调色盘展开状态 `wheel_open` 与本地 `WheelState`（HSV + 上次十六进制）；`sync_device_drafts` 只为当前已接管设备保留草稿，未编辑（`!dirty`）的草稿随 Core 最新状态更新，正在编辑或待应用的草稿不会被 220 ms 轮询覆盖；设备取消接管后其草稿被移除。拖动色轮或明度会更新 `color_input`、HSV 与预览并把 `dirty=true`，但不写 Core；应用成功时 `poll_task` 移除 `pending_device` 对应草稿并按 Core 重建（重新进入自定义编辑器时保留展开状态），失败时保留草稿、展开状态与错误信息以便修正重试。
   - **后台执行**：接管开关（`set_device_enabled_at`）、方案切换（`set_device_scheme_at`）、「应用方案」均通过 `spawn_task` 在后台线程执行；期间 `busy` 置位，全部设备卡片控件暂时禁用并显示进度 InfoBar。重复接管/方案操作在 Core 中只触发后端对象原地重建（见 2.5 与 4.4），OpenRGB 进程保持运行。
 - 空设备列表时显示“暂未发现设备”及根据演示/真实后端给出的检查提示。
 
@@ -122,6 +125,7 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 - 快速 Core 操作（开关、恢复自动、亮度、颜色、规则增删/启停）用 `core_try` 同步执行，成功后立即刷新快照；失败把错误文本放到页面 InfoBar 或 `global_error`。
 - 可能耗时数秒的操作（刷新设备、切换 OpenRGB/演示后端、逐台接管/取消接管、切换「跟随全局/保持熄灭」、应用自定义方案）用 `spawn_task` 放到名为 `lumen-gui-task` 的后台线程：线程内获取 Core 锁、`catch_unwind` 包裹执行，通过 mpsc 把结果传回界面线程并 `request_repaint`；期间 `busy` 置位，控件禁用、显示进度 InfoBar，界面不阻塞在 Core 锁上。设备类任务还会记录 `pending_device`，成功后清除对应草稿、失败时保留草稿。
 - 后端切换成功后界面提示可能需稍等几秒再点「刷新设备」；每次后台任务完成后会重新探测本机 OpenRGB 路径并刷新快照。仅修改设备接管范围或独立方案时，`commit_config` 走轻量后端重建路径，不调用 `supervisor.terminate_child()`，因此托管的 OpenRGB 进程不会重启或中断（详见 4.4）。
+- **HSV 调色盘的性能与写入边界**：调色盘只在展开时由 `color_wheel_panel` 绘制；色轮把 8 环×64 段的所有三角形合并成一个 `egui::Mesh`（单次网格绘制），明度 V 使用普通滑条；收起后不进入面板函数、不产生调色盘网格。拖动/点击色轮或 V 滑条只更新本地 `WheelState`（概览）或 `DeviceDraft.wheel` + `color_input` + 预览（设备页，置 `dirty` 防止轮询覆盖），不拿 Core 锁、不写配置；显式点「应用」/回车才 `core_try(set_color_at)`，设备页点「应用方案」才走后台 `apply_device_custom`。纯黑输入（V=0）作为色轮种子时把 V 提到 1 以免色轮不可选，其它暗色保持原 V。
 
 ### 2.4 系统托盘、收托盘最小化与 GuiSignals
 
@@ -171,103 +175,133 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 | 从托盘重新打开 | — | WS ≈ 26 MB；CPU ≈ 0.02 秒 / 4 秒 |
 | 稳定性 | — | 进程稳定、窗口渲染正常（已截图验证） |
 
-同环境参考：OpenRGB 进程 WS ≈ 33 MB、私有 ≈ 10.7 MB。最终 Windows x64 release 为 12,308,480 字节，SHA-256 `9022bbfcc3b447d6baef970f05e858b9281044b4937c2f4571ac654237f3d25e`。
+同环境参考：OpenRGB 进程 WS ≈ 33 MB、私有 ≈ 10.7 MB。最终 **v0.2.0** Windows x64 release 为 **12,445,696 字节**，SHA-256 `77bcb39b7c3188bd57012354967badb0432487ebff53f4cb7934d3352c1e9656`；已做路径脱敏重建，二进制不含本机用户名、用户目录或源码盘路径、个人硬件型号字符串（扫描通过），与 `dist/lumen.exe` 同一哈希。
 
 **口径**：工作集（Working Set，常驻物理内存）显著下降，但私有提交量/Commit 在收托盘后仍约 400 MB（`wgpu`/DX12 与 显卡驱动/渲染栈的虚拟提交与驱动保留），不随工作集回收而消失；Task Manager 的“提交大小/Commit size”仍会显示约 400 MB。工作集不是私有内存，不能写成“总内存只有 2 MB”。CPU 为单核占比；不同 GPU/驱动、分辨率/刷新率、Windows 版本与实际状态会得到不同数值。
 
 ## 3. 定时引擎、事件键与手动接管状态机
 
-### 3.1 求值规则
+### 3.1 求值规则与 `targets` 设备范围
 
-`schedule::evaluate(schedules, now)` 是纯函数，输入本地无时区的 `NaiveDateTime`。对每条**启用**规则，在 `now` 所在日向前、向后各搜索 8 天，找到：
+`schedule::evaluate(schedules, now)` 是纯函数，输入本地无时区的 `NaiveDateTime`。对每条**启用**规则，在 `now` 所在日向前、向后各搜索 8 天，得到全量规则视图的 `latest`（不晚于 now）与 `next`（严格晚于 now）。此外，按设备求值使用同一套搜索/排序逻辑，只是先按 `targets` 过滤规则：
 
-- `latest`：不晚于 `now` 的最近一次触发；
-- `next`：严格晚于 `now` 的下一次触发。
+```text
+schedule_applies_to(schedule, vendor, device_name):
+    targets 为空 → true（全部受接管设备）
+    否则任一 target 通配符匹配 device_name 或 "vendor device_name"（忽略大小写）→ true
 
-自动目标 `auto_on()` 等于 `latest.action == On`；若 `latest` 为 `None`（没有规则、全部停用或无有效星期），自动目标为**点亮**。因此“跨夜”不需要单独的结束时间：默认每天 23:30 熄灭、07:00 点亮，凌晨时段最近一次触发是前一天的 23:30，自然保持熄灭。
+evaluate_for_device(schedules, vendor, name, now):
+    仅纳入 schedule.enabled && schedule_applies_to(...) 的规则，搜索前后 8 天
+device_auto_on(...) = evaluate_for_device(...).auto_on()
+```
 
-比较规则：
+对每台受接管设备，自动目标 = **不晚于当前时刻的最近一次适用于它的启用规则动作**；若没有适用规则（`latest=None`，包括没有规则、全部停用、或没有一条 targets 命中它），默认**点亮**。默认两条每日规则 `23:30` Off、`07:00` On 的 `targets` 为空，因此适用于所有设备，跨夜自然成立。同一设备同时命中同一分钟的 on/off 时仍熄灭优先。
 
-- `latest` 排序键为 `(触发本地时间, action == Off, 规则下标)`，越大越新。同一分钟同时有 on/off 时**熄灭优先**；同为熄灭或同为点亮时取下标更大的规则。
-- `next` 取 `(触发时间, 下标)` 最小者。
-- 时间解析接受 `H:MM` 或 `HH:MM`，规范为两位小时；范围 00:00–23:59。星期序列化为小写 `mon`…`sun`；CLI 的 `--days` 额外接受 `monday` 等别名与中文星期、以及 `all`/`weekdays`/`weekend`；重复星期会被拒绝。
-- 规则 `build_schedule` 会 trim 名称、限制 1–40 字符、拒绝控制字符、规范化时间、拒绝空星期/重复星期、按周一至周日排序；名称忽略大小写不能重复。
+全量 `evaluate` 的 `latest/next` 用于状态摘要（`current_event` / `next_event` 与 `targets_label`）以及“任一启用规则真实到点”的窗口判定；每台设备的 `auto_on` 则来自 `device_auto_on`。
+
+比较/校验规则：
+
+- `latest` 排序键为 `(触发本地时间, action == Off, 规则下标)`，越大越新；`next` 取 `(触发时间, 下标)` 最小者。
+- 时间解析接受 `H:MM` 或 `HH:MM`，规范为两位小时；范围 00:00–23:59。星期/日期序列化与解析同前，重复星期被拒绝。
+- `build_schedule` 校验规则：名称 trim/1–40 字符/无控制字符/忽略大小写唯一（由 Core 校验）；`targets` 最多 64 项，每项 trim 后非空、≤160 字符、无控制字符、忽略大小写不能重复，保存时按 `to_lowercase()` 排序。
+- `targets` 同时尝试匹配设备名称与 `"<厂商> <名称>"`；同名设备（如两条 `ENE DRAM`）会同时命中同一个 target，Lumen 无法仅凭名称区分它们。空的 `[schedules]` 与旧配置缺省 `targets` 都按“全部受接管设备”处理。
 
 ### 3.2 事件键与“真实到点”窗口
 
-每次触发的事件键：
+每次触发的事件键仍为：
 
 ```text
 事件键 = <规则数组下标>:<本地日期 YYYY-MM-DD>T<本地时间 HH:MM>:<动作 on|off>
 示例   = 0:2026-12-25T23:30:off
 ```
 
-事件键不包含规则名称，包含下标、触发时刻与动作。但**现在事件键变化不再清除手动接管**；`state.json` 新增：
-
-```text
-last_tick_at = <上次判定的本地日期时间 YYYY-MM-DDTHH:MM:SS>
-```
-
-`reconcile_at` 中的到点判定：
+事件键不包含规则名称与 `targets`。`last_tick_at` 记录上次判定的本地时间。`reconcile_at` 中的到点判定（全量规则视图）：
 
 ```text
 previous_tick = 解析 last_tick_at（可能为空）
 triggered = previous_tick 存在 && now > previous_tick
-            && latest 存在 && latest.at > previous_tick
+            && 全量 latest 存在 && latest.at > previous_tick
 ```
 
-即只有触发时刻落在 `(上次判定时刻, 本次判定时刻]` 内的最新定时点，才算**真实到点**。`last_event_key` 仍保存最近已处理触发，用于日志/状态与识别规则是否变化，但不再作为清除手动接管的开关。
+即只有触发时刻落在 `(上次判定时刻, 本次判定时刻]` 内的任一启用规则，才算**真实到点**。到点后清除手动接管并按每台设备当前的自动计划重新应用。`last_event_key` 仍保存全量最近已处理触发，用于日志/状态与识别规则是否变化，但不作为清除手动接管的开关。
 
 | 变更或事件 | `last_event_key` | 手动接管 | `triggered` |
 | --- | --- | --- | --- |
 | 仅重命名最近规则 | 不变 | 保留 | 否 |
-| 运行中通过 CLI/界面/API 新增/删除/启停/修改规则（时间、动作、星期等），即使最近点身份或下标改变、即使新增一条已过去的更晚规则 | 可能更新 | **保留** | 否（规则编辑方法先写入 `last_tick_at = now`） |
-| 同一时刻真正到达某启用规则的触发时刻 | 更新为该点 | 结束，按该点动作执行并回到自动 | 是 |
-| 启动/唤醒时发现停机期间已有定时点过去 | 更新 | 结束（若有手动接管），按最近点补齐 | 是（上次持久化的 `last_tick_at` 早于该点） |
+| 运行中通过 CLI/界面/API 新增、**编辑**（`update_schedule_at`，含名称/动作/时间/星期/启停/`targets`）、启停或删除规则，即使最近点身份/下标改变、甚至新增已过去的更晚规则 | 可能更新 | **保留** | 否（规则管理方法先写入 `last_tick_at = now`） |
+| 同一时刻真正到达任一启用规则的触发时刻 | 更新为该点 | 结束，按每台设备的当前自动计划重新应用并回到自动 | 是 |
+| 启动/唤醒时发现停机期间已有定时点过去 | 更新 | 结束（若有手动接管），按各设备最近点补齐 | 是（上次持久化的 `last_tick_at` 早于该点） |
 | `lumen auto`、界面/托盘「恢复自动」 | 不变 | 显式清除 | 不适用 |
 
-定时规则管理方法（`add_schedule_at`、`set_schedule_enabled_at`、`remove_schedule_at`）在 `commit_config` 之前先把 `last_tick_at` 设为当前时刻并保存状态，因此编辑后的下一次 reconcile 中 `previous_tick == now`，不会把编辑误判为真实到点。若没有手动接管且 `last_event_key` 变化，只记录“定时规则已变化…”并让自动目标随新配置更新；若有手动接管，则记录“保持手动接管，直到下一个定时点到达”。
+规则管理方法（`add_schedule_at`、`update_schedule_at`、`set_schedule_enabled_at`、`remove_schedule_at`）在 `commit_config` 之前先把 `last_tick_at` 设为当前时刻并保存状态，因此编辑后的下一次 reconcile 中 `previous_tick == now`，不会把编辑误判为真实到点。`update_schedule_at(index, draft, now)` 按列表下标替换规则，使用 `build_schedule` 验证/规范化，重名校验排除自身，保留当前下标；索引不存在或与其他规则同名（忽略大小写）报错且不改变配置。若没有手动接管且 `last_event_key` 变化，只记录“定时规则已变化…”并让自动计划随新配置更新；若有手动接管，则记录“保持手动接管，直到下一个定时点到达”。
 
-### 3.3 状态变量
+### 3.3 状态变量与完整帧
 
-- 持久化状态 `state.json`：`last_event_key`、`last_tick_at`、`override_state`（`null` 自动 / `true` 手动点亮 / `false` 手动熄灭）、`lights_on`（最近一次成功写入硬件的开关）、`http_port`（进程实际绑定的内部 API 端口）、`updated_at`。
-- 进程内变量：`desired_on`（当前期望开关）、`applied_spec`（最近成功应用的 `Spec`）、`bound_port`、`Config`、后端与 supervisor、`pending_config_hash` 等。
-- `Spec` 为 `(on, color, brightness)`；`on == false` 时比较忽略颜色与亮度，因此熄灯期间改颜色/亮度不会重写硬件，但会写入配置并在下次点亮时使用。
-- `status_json`：`desired_on = override_state.unwrap_or(auto_on)`；`mode = manual` 当且仅当 `override_state.is_some()`；`on = persisted.lights_on`（最近成功值）；`in_sync = backend_ok && applied_spec == 当前目标 Spec`。
+- 持久化状态 `state.json`：`last_event_key`、`last_tick_at`、`override_state`（`null` 自动 / `true` 手动点亮 / `false` 手动熄灭）、`lights_on`（最近一次成功应用帧的汇总开关）、`http_port`、`updated_at`。
+- 进程内变量：`desired_on`（当前目标帧的汇总开关）、`applied_spec`（最近成功应用的 `Spec`）、`bound_port`、`Config`、后端与 supervisor、`pending_config_hash` 等。
+- `LightFrame { on, color, brightness, device_power: Vec<DevicePower{name,on}> }`：`device_on(name)` 查找 `device_power` 中同名项，未列出则沿用 `on`。`Spec = (on, color, brightness, device_power)`；比较时 `on` 与 `device_power` 必须相等，`on == false` 时忽略颜色/亮度（熄灯期间改色/亮度不重写硬件，但仍保存到配置）。
 
-### 3.4 状态机
+`Core::build_frame(now, ignore_override)` 的算法：
 
 ```text
-                 ┌───────────────────────────────┐
-                 │ 自动模式 Auto                  │
-                 │ override_state = None         │
-                 │ 目标 = auto_on(latest)         │
-                 └───────┬───────────────▲───────┘
-        手动 on/off 且与自动目标不同 │               │ 手动值与自动目标一致 → 保持/回到自动
-                         ▼               │
-         ┌───────────────────────────────┴───────┐
-         │ 手动接管 Manual(on 或 off)             │
-         │ override_state = Some(true/false)      │
-         │ 目标 = 手动值；规则编辑不清除          │
-         └───────┬───────────────────────────────┘
-                 │ ① 定时点真实到达（triggered） ② lumen auto / 界面或托盘“恢复自动”
+manual = ignore_override ? None : override_state
+if manual = Some(on):
+    return LightFrame { on, color, brightness, device_power: [] }   # 手动接管统一覆盖全部
+selected = devices 中 selected=true 的设备
+if selected 为空:
+    # 首次连接后端前尚未发现设备：先用全量最近规则 auto_on 作为临时汇总
+    return LightFrame { on: evaluate_local(schedules, now).auto_on(), device_power: [] }
+states = [ (d.name, device_auto_on(schedules, d.vendor, d.name, now)) for d in selected ]
+any_on = states 中任一为 true
+if any_on:
+    device_power = 去重后列出 states 中 on=false 的设备名（DevicePower{name, on:false}）
+    return LightFrame { on: true, color, brightness, device_power }
+else:
+    return LightFrame { on: false, color, brightness, device_power: [] }  # 全部写黑
+```
+
+`status_json` 的全局与单设备字段：
+
+- `auto_frame = build_frame(now, true)`：纯自动计划；`target_frame = build_frame(now, false)`：当前有效目标（含手动接管）。
+- 顶层 `on` = `persisted.lights_on`（最近成功帧的 `frame.on`，即至少一台受接管设备目标点亮）；`auto_on = auto_frame.on`（纯自动计划是否至少一台目标点亮）；`desired_on = target_frame.on`（手动接管时等于手动值，否则同自动聚合）；`mode = manual` 当且仅当 `override_state.is_some()`；`in_sync = backend_ok && applied_spec == Spec::from_frame(target_frame)`，比较完整帧（含每台设备的 `device_power`）。
+- `devices[]` 中仅 `selected=true` 的条目附加 `auto_on = device_auto_on(...)` 与 `desired_on = override_state.unwrap_or(auto_on)`；它们描述**计划/手动开关目标**。方案 `off` 仍让最终 LED 写黑，自定义方案只改变颜色/亮度，不改变这两个布尔值。
+- `schedules[]`、`current_event`、`next_event` 带 `targets` 与 `targets_label`：空显示“全部设备”；1–2 项用“、”连接；超过 2 项为“首项 等 N 台设备”。
+
+### 3.4 状态机与手动覆盖判定
+
+```text
+                 ┌─────────────────────────────────────────────┐
+                 │ 自动模式 Auto                                │
+                 │ override_state = None                       │
+                 │ 目标 = 每台设备按最近一次适用规则求值       │
+                 └───────┬───────────────────────────▲─────────┘
+   手动 on/off 与纯自动计划不完全一致 │                           │ 手动与纯自动计划完全一致
+                         ▼                           │
+         ┌─────────────────────────────────────────────┴─────────┐
+         │ 手动接管 Manual(on 或 off)                             │
+         │ override_state = Some(true/false)                      │
+         │ 目标帧 on=手动值、device_power=[]：统一覆盖全部受接管设备 │
+         │ 规则新增/编辑/启停/删除均不清除，规则编辑不伪装成到点   │
+         └───────┬───────────────────────────────────────────────┘
+                 │ ① 任一启用规则的真实到点（triggered） ② lumen auto / 界面或托盘“恢复自动”
                  ▼
-         清除 override；① 按该定时点动作执行并记录“结束手动接管”，② 立即按自动目标同步
+         清除 override；① 按每台设备当前自动计划重新应用并记录“结束手动接管”，② 立即按自动计划同步
 ```
 
 具体入口：
 
-- `set_power_at(on, now)`（CLI `on`/`off`、托盘开/关灯、界面总开关、`/api/power`）：先求值当前最新事件并写入 `last_event_key`，同时令 `last_tick_at = now`；若请求值与当前自动目标相同则 `override_state = None`，否则为 `Some(on)`。随后保存状态并立即尝试应用。因为到点窗口的下界已被推进到 now，这次手动操作本身不会被当作到点。
+- `set_power_at(on, now)`（CLI、托盘、界面总开关、`/api/power`）：先求值全量最新事件写入 `last_event_key`，令 `last_tick_at = now`；再用 `auto_frame = build_frame(now, true)` 判断：`on` 与自动计划完全一致仅当 `auto_frame.on && auto_frame.device_power.is_empty()`（自动下所有受接管设备都亮）；`off` 完全一致仅当 `!auto_frame.on`（自动下全部熄灭）。一致则 `override_state=None`，否则 `Some(on)`；随后保存状态并应用。因为到点窗口下界已推进到 now，这次手动操作本身不会被当作到点。
 - `toggle_at`：以最近一次成功状态 `lights_on` 取反后调用 `set_power_at`。
-- `clear_override_at`（CLI `auto`、托盘/界面「恢复自动」、`/api/auto`）：清空 `override_state` 并立即按自动目标同步；不改颜色、亮度或定时规则。
-- 规则编辑方法与 `reconcile_at` 的交互见 3.2；`tick()` 每个调度周期先热重载配置再 reconcile。
+- `clear_override_at`（CLI `auto`、托盘/界面「恢复自动」、`/api/auto`）：清空 `override_state` 并立即按每台设备的自动计划应用。
+- 规则管理方法见 3.2；`tick()` 每个调度周期先热重载配置再 reconcile。
 
 边界语义：
 
-- **无启用规则**时 `latest = None`、自动目标为点亮；手动 `off` 仍进入手动接管（`override_state = Some(false)`），之后规则编辑不会清除它，直到 `auto` 或某条启用规则的时间真实到达。
-- **重启后的手动接管**：`last_tick_at` 与 `override_state` 都持久化。若停机期间没有定时点过去（即使配置文件里规则被改过），重启后保留手动接管；若停机期间有启用定时点已经过去，启动时 `triggered = true`，清除手动接管并按最近点补齐。首次运行（无 `last_tick_at`）不会误判为到点，但 `Core::new` 仍会执行启动同步把硬件置于当前目标。
-- 亮度/颜色不属于 on/off 手动接管，不改变 `mode`；灯光熄灭时只更新配置，点亮时立即尝试应用。
-- 手动接管并不阻止后台每 2 秒的重试或每 60 秒的重同步，它们始终写入当前期望的手动目标。
+- **无启用规则**时每台设备没有适用规则，自动计划为全部点亮；手动 `off` 仍进入手动接管（`override_state=Some(false)`），之后规则编辑不会清除它，直到 `auto` 或某条启用规则的时间真实到达。
+- **部分亮、部分灭的自动计划**下（例如全局熄灯但某台风扇的定向规则已触发为点亮，或反之），无论手动 on 还是 off 都与自动计划不完全一致，都会进入手动接管并统一覆盖全部受接管设备。
+- **重启后的手动接管**：`last_tick_at` 与 `override_state` 持久化。若停机期间没有启用规则的真实到点（即使规则/`targets` 被改过），重启后保留手动接管；若期间任一启用规则触发，启动时 `triggered=true`，清除手动接管并按各设备最近点补齐。首次运行（无 `last_tick_at`）不误判为到点，但 `Core::new` 仍执行启动同步。
+- 亮度/颜色不属于 on/off 手动接管，不改变 `mode`；灯光熄灭时只更新配置并在下次点亮时生效。
+- 手动接管不阻止每 2 秒失败重试或每 60 秒重同步，它们始终写入当前期望帧（手动接管时统一 on/off、`device_power=[]`）。
 
 ## 4. 同步、失败重试与持久化
 
@@ -287,18 +321,20 @@ tick():
         保持 override；按是否初启记录“保持手动接管”或“定时规则已变化…”
     else if initial: 记录启动时的自动/手动状态
     last_tick_at = now; 若 state_changed 或 initial 则保存状态
-    desired_on = override_state.unwrap_or(outcome.auto_on())
-    target = Spec { on: desired_on, color, brightness }
+    auto_frame = build_frame(now, ignore_override=true)   # 纯自动计划
+    frame      = build_frame(now, ignore_override=false)  # 当前有效目标（含手动覆盖）
+    desired_on = frame.on                                 # 至少一台受接管设备目标点亮
+    target = Spec::from_frame(frame)                      # on/color/brightness/device_power
     spec_changed = applied_spec != target
     retry_due    = !backend_ok && 距上次尝试 ≥ 2 秒
     periodic_due =  backend_ok && 距上次成功 ≥ 60 秒
     if force || (spec_changed && backend_ok) || retry_due || periodic_due: apply_target(...)
 ```
 
-- **`force=true` 的来源**：启动同步、手动 on/off、`auto`、`/api/refresh`、真实到点 triggered、backend 配置差异或热重载/界面切换 OpenRGB/Mock、界面逐台接管或应用方案（`commit_config(force_apply=true)`）。其中任何 backend 差异都会把 `force` 置为 true；只有连接/进程字段变化才走 `switch_backend`，设备筛选/独立方案变化仅走轻量后端重建后再强制应用。规则编辑本身不直接 force，但若自动目标 Spec 改变且后端正常会走 `spec_changed` 立即应用；若后端异常则等重试窗口。
+- **`force=true` 的来源**：启动同步、手动 on/off、`auto`、`/api/refresh`、真实到点 triggered、backend 配置差异或热重载/界面切换 OpenRGB/Mock、界面逐台接管或应用方案（`commit_config(force_apply=true)`）。其中任何 backend 差异都会把 `force` 置为 true；只有连接/进程字段变化才走 `switch_backend`，设备筛选/独立方案变化仅走轻量后端重建后再强制应用。规则新增/编辑/启停/删除本身不直接 force，但若新的每设备计划使目标帧 `Spec` 改变且后端正常，会走 `spec_changed` 立即应用；若后端异常则等重试窗口。若 `was_override=false` 或刚结束手动接管且帧为部分熄灭，会记录“按设备定时目标：<设备名> 保持熄灭”。
 - **失败重试**：应用失败后 `backend_ok=false`，此后每次达到 ≥2 秒间隔就重试，直到成功；期间目标变化会在下一次重试时带上最新目标。
 - **周期幂等同步**：后端正常且距上次成功 ≥60 秒时，重新发现设备并把当前整帧目标再写一遍；内容未变、未恢复时不重复写日志。
-- 应用成功：更新 `lights_on`、`applied_spec`、清空错误、刷新设备快照、`last_success = now`，调用 `supervisor.maintain(true)` 回收已退出子进程并保存状态；恢复/变化时记录日志。失败：保留上次成功的 `applied_spec`/`lights_on`，记录 `backend_error`、`in_sync=false`；仅当错误为 `BackendError::Unavailable`（TCP 连接失败）时调用 `supervisor.maintain(false)` 尝试拉起 OpenRGB；协议错误或设备无 Direct 模式不会触发重启。
+- 应用成功：`persisted.lights_on = frame.on`、`applied_spec = Spec::from_frame(frame)`、清空错误、刷新 `devices` 快照、`last_success = now`，调用 `supervisor.maintain(true)` 回收已退出子进程并保存状态。应用后会用新发现的设备清单重算 `build_frame(now, false)`；若与刚写入的帧不一致（例如首次启动时设备列表为空，先用全量最近规则生成临时帧），把 `applied_spec=None`，下一次 tick 立即补齐按设备计划。日志按 `frame.on`、是否存在 `device_power` 熄灭项显示“熄灭 / 点亮（部分设备按定时熄灭）/ 点亮”。失败：保留上次成功的 `applied_spec`/`lights_on`，记录 `backend_error`、`in_sync=false`；仅当错误为 `BackendError::Unavailable`（TCP 连接失败）时调用 `supervisor.maintain(false)` 尝试拉起 OpenRGB；协议错误或设备无 Direct 模式不会触发重启。
 - 设备发现只在后端 `apply`（含周期重同步）或独立命令 `lumen devices` 时进行；预览校验失败不写入任何硬件。
 
 ### 4.2 持久化与日志
@@ -351,18 +387,19 @@ selected = setting.enabled.unwrap_or(base)
 - `set_device_scheme_at(device_name, mode, color: Option<&str>, brightness: Option<u8>, now)`：trim 设备名并拒绝空名；可选颜色先经 `Rgb::parse` 规范为大写 `#RRGGBB`，可选亮度必须在 1–100；同样按精确 key 查找，没有则由当前全局颜色/亮度新建。设置 `mode`；仅在参数为 `Some` 时覆盖 `color`/`brightness`；若 `mode==Custom` 再校验一次颜色。**仅当新建条目时**自动设 `enabled=Some(true)`，避免对默认不接管的设备设置方案后仍被排除；已有条目保留原 `enabled` 与未传入的字段。追加到末尾后 `commit_config(..., true)`，记录“跟随全局/自定义颜色/保持熄灭”日志。
 - 两个方法都走配置校验、规范 TOML 原子写入、更新已知哈希并立即强制应用；在 Core 测试中，逐台接管内存条并应用 `#FF8800 / 55%` 后，配置落盘、状态立即变为 `selected=true`、`scheme=custom`、`scheme_color=#FF8800`、`scheme_brightness=55`，全局 `color/brightness` 和其他设备方案不变，日志出现“设备接管范围/独立灯光方案已更新”而不出现“切换灯光后端”。
 
-**每台设备的最终颜色**（`backend::device_led_color(frame, effective)`）：
+**每台设备的最终颜色**（`backend::device_led_color(frame, effective, device_on)`）：
 
 ```text
-if !frame.on || effective.scheme == Off: 返回 [0, 0, 0]
+device_on = frame.device_on(controller.name)   # device_power 中同名项优先，否则取 frame.on
+if !device_on || effective.scheme == Off: 返回 [0, 0, 0]
 else if effective.scheme == Custom:
     返回 effective.custom_color.scale(effective.custom_brightness)
 else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 ```
 
-- 全局帧 `on=true`：`inherit` 用全局颜色/亮度缩放；`custom` 用设备自己的颜色/亮度缩放；`off` 写全黑。全局帧 `on=false`（定时熄灯、手动关灯、`/api/power` off 等）：所有被接管设备（包括 custom 与 off）写 `[0,0,0]`。
-- 全局颜色/亮度只属于 `[lighting]` 与 `LightFrame`；自定义方案保存在各自 `DeviceSetting`，互不影响。全局调色/调亮度不会重写或清除单设备自定义值。
-- OpenRGB 后端仍先对所有被接管设备（含方案 `off`）预校验可直控模式，再按各自最终颜色写整条 LED；`leds_updated`、`selected_device_count`、`led_count` 都按“已接管”设备统计（包含方案 `off` 的接管设备，不含未接管设备）。取消接管后该设备不再收到任何模式/LED 写入，其原有灯光不会被 Lumen 复位。
+- `frame.on=true` 且该设备未被 `device_power` 标记为关：`inherit` 用全局颜色/亮度缩放；`custom` 用设备自己的颜色/亮度缩放；方案 `off` 写全黑。某设备被定向规则设为熄灭时，`frame.device_power` 中 `DevicePower{name,on:false}` 使 `device_on=false`，该设备写全黑（即使其方案为 inherit/custom）；其它设备仍可按 `frame.on=true` 正常着色。`frame.on=false`（自动全灭、手动关灯等）时所有被接管设备写 `[0,0,0]`。
+- 因此最终是否发光由三层共同决定：**规则/手动开关目标**（`frame.on` + `device_power`）→ **设备方案**（`off` 写黑 / `custom` 独立色 / `inherit` 全局色）→ 后端 `backend_ok`。全局颜色/亮度只属于 `[lighting]` 与 `LightFrame`；自定义方案保存在各自 `DeviceSetting`，互不影响。全局调色/调亮度不会重写或清除单设备自定义值。
+- OpenRGB 后端仍先对所有被接管设备（含方案 `off` 与被定向定时熄灭的设备）预校验可直控模式，再按各自最终颜色写整条 LED；`leds_updated`、`selected_device_count`、`led_count` 都按“已接管”设备统计（包含方案 `off` 与暂时被定向规则熄灭的接管设备，不含未接管设备）。取消接管后该设备不再收到任何模式/LED 写入，其原有灯光不会被 Lumen 复位。
 
 **仅设备配置变化时不重启 OpenRGB**：`adopt_backend_change(old_backend, reason)` 通过 `backend_connection_changed` 判断——仅 `kind`、`host`、`port`、`manage_server`、`executable`、`server_args` 任一不同才 `switch_backend`（终止旧托管子进程并重建 supervisor）；否则只重建 `backend` 对象、清空 `applied_spec` 与 `backend_error`、记录“设备接管范围/独立灯光方案已更新（reason）”，保留 supervisor 与 OpenRGB 子进程，随后由强制 reconcile 立即应用。
 
@@ -424,6 +461,18 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 - 打开内存条并设 `mode=custom`、`color=#FF8800`、`brightness=42` 时，`discover()` 返回 3 台全部 `selected=true`，内存条 `scheme=custom`、`scheme_color=#FF8800`、`scheme_brightness=42`，`apply` 的 `leds_updated=24+48+10=82`。
 - 没有接管设备时 `apply` 返回错误“没有设备被接管，请检查 include/include_kinds/exclude 或单设备接管设置。”；只把最近一帧保存在内存里用于演示/测试，不访问硬件或系统灯光接口。CLI 与界面都会明确标记演示模式。
 
+**ARGB 灯区 LED 数量（OpenRGB 侧配置，真实部署修复）**
+
+- OpenRGB 控制器解析把各区域报告的 `leds_count` 累加为该设备的总 LED 数；`leds_count=0` 的灯区不贡献 LED，Lumen 的 1050 更新只会写设备报告的总 LED 数。ASUS Aura USB 主板曾把 `Addressable RGB Header 1/2/3` 报告为 0 颗（`leds_max=500`），导致主板设备只报告 1 颗本体 LED（加显卡 4 颗），机箱 ARGB 风扇/灯带完全收不到 Lumen 的关灯写入。
+- 修复通过 OpenRGB SDK 的 **ResizeZone** 请求（packet 1000，payload 为 `zone_idx u32`、`new_size u32`）把三个 ARGB 灯区各设为 100 颗；OpenRGB 持久化到 `%APPDATA%\OpenRGB\Configuration.json`，重启新的 OpenRGB 进程后仍为 100/100/100。之后主板设备为 301 颗 LED（1+100+100+100），Lumen `off` 写黑全部 301 颗，用户确认机箱灯熄灭。
+- **Lumen 当前不发送 packet 1000，也不自动猜测 ARGB 接口长度或提供独立的灯带长度配置字段**；灯区长度需在 OpenRGB GUI 的 Resize Zones（或同等 OpenRGB 工具/SDK）中配置并持久化，再由 Lumen 重新发现/同步。100 只是本次配置值，实际上限由 OpenRGB 报告的 `leds_max`（本次 500）决定。若 OpenRGB 重置后灯区又为 0，需要重新调整。
+
+### 5.6 内存灯、管理员权限与 PawnIO（真实部署）
+
+- Windows 上 OpenRGB 通过 SMBus/I2C 访问 DDR5 内存灯（本机为 ENE 控制器）。若 OpenRGB 日志出现 `Could not open PawnIO` 或 SMBus 接口初始化失败，说明缺少 PawnIO 或 OpenRGB 权限不足。OpenRGB 必须以管理员身份运行；Lumen 的 `HIGHEST` 登录计划任务会以最高权限启动托管 OpenRGB，而普通权限终端手动启动可能检测不到内存灯。
+- PawnIO 是**第三方驱动，不是 Lumen 自带或自动安装的组件**。本次从官方 https://pawnio.eu/ 下载 `PawnIO_setup.exe`（PawnIO 2.2.0，代码签名 Valid，签名者 `namazso.eu`），静默安装参数 `-install -silent`，安装到 `C:\Program Files\PawnIO`。卸载用 `PawnIO_setup.exe -uninstall -silent` 或系统卸载“PawnIO 2.2.0”。
+- 安装并重启 OpenRGB 后，本机两条 RGB DDR5 内存条均被 OpenRGB 报告为 `ENE DRAM`（vendor ENE，类别“内存”，每条 8 颗 LED，Direct flags=0x20）。`内存` 不在默认六类内；`[[backend.device_settings]]` 写入 `key = "ENE DRAM"`、`enabled = true`、`mode = "inherit"` 会同时匹配并接管两条同名设备（Lumen 按名称无法区分同名设备）。当前选中主板 + 显卡 + 两条 ENE DRAM（4/6 台、321 颗 LED、`in_sync=true`）。其它品牌/型号/控制器是否受支持取决于 OpenRGB 与 PawnIO，不作保证。
+
 ## 6. OpenRGB 托管（OpenRgbSupervisor）
 
 `OpenRgbSupervisor` 在 Core 内持有 `Option<Child>`、子进程启动时间、连续失败计数、`next_attempt` 与最近错误。仅在 `backend.kind == "openrgb"`、`manage_server == true` 且 `host` 为本机（`127.0.0.1`/`localhost`/`::1`，允许 IPv6 方括号）时工作；远程地址只在 `maintain(false)` 时返回明确错误，不尝试拉起。
@@ -464,7 +513,7 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 | 方法 | 路径 | 请求 | 成功响应 | 错误 |
 | --- | --- | --- | --- | --- |
 | GET | `/` | 无 | `200 {"service":"lumen","ok":true,"interface":"native-desktop","message":"…"}`；`message` 说明 Lumen 使用原生桌面窗口与系统托盘，此端口仅供本机命令行 API 使用 | —（根路径不在 API 守卫范围内） |
-| GET | `/api/health` | 无 | `200 {"ok":true,"service":"lumen","version":"0.1.0","pid":<u32>}` | `403` Host 非本机/端口不符 |
+| GET | `/api/health` | 无 | `200 {"ok":true,"service":"lumen","version":"0.2.0","pid":<u32>}` | `403` Host 非本机/端口不符 |
 | GET | `/api/status` | 无 | `200`，完整状态 JSON（见下） | `403` Host 守卫 |
 | POST | `/api/power` | `{"on": true 或 false}` | `200`，状态；进入/保持自动或手动接管并立即尝试应用 | `400` 缺少布尔 `on`；`403` 跨站写/坏 Host |
 | POST | `/api/toggle` | 无（忽略请求体） | `200`，状态；按最近成功状态取反并立即尝试应用 | `403` |
@@ -474,8 +523,9 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 | POST | `/api/refresh` | 无（请求体忽略） | `200`，状态；记录日志并强制发现设备/重新同步 | 应用失败不返回 HTTP 错误，体现在 `backend.ok=false` 与 `backend.error`；`403` |
 | POST | `/api/reload` | 无（请求体忽略） | `200`，状态；立即检查配置并同步 | 加载失败体现在日志，旧配置继续使用；`403` |
 | POST | `/api/gui/show` | 无（请求体忽略） | GUI 进程：`200 {"ok":true,"message":"已请求显示 Lumen 桌面窗口"}`，置位 `GuiSignals.show` | 无界面 `daemon`：`409 {"error":"当前运行的是无界面后台进程，没有可显示的桌面窗口；请先执行 `lumen stop`，再用 `lumen` 启动桌面界面。"}`；`403` |
-| POST | `/api/schedules` | `{"name":str,"action":"on" 或 "off","at":"HH:MM","days":["mon",…],"enabled":bool?}` | `200`，状态；追加规则并写回配置 | `400` 字段/规则非法或重名（忽略大小写）；`403` |
-| PATCH | `/api/schedules/{index}` | `{"enabled": true 或 false}` | `200`，状态；写回配置并同步 | `400` 缺少布尔 `enabled`；`404` 下标不存在；`403` |
+| POST | `/api/schedules` | `ScheduleDraft`：`{"name":str,"action":"on" 或 "off","at":"HH:MM","days":["mon",…],"enabled":bool?,"targets":[str,…]?}` | `200`，状态；校验/规范化（含 `targets` 排序去重）后追加规则并写回配置、立即按新计划同步 | `400` 字段/规则/targets 非法或重名（忽略大小写）；`403` |
+| PUT | `/api/schedules/{index}` | 完整 `ScheduleDraft`（同上，可含 `targets`） | `200`，状态；经 `update_schedule_at` 按原下标替换规则，重名校验排除自身，保留手动接管，写回配置并立即按新计划同步 | `400` 字段/规则/targets 非法或与其他规则重名；`404` 下标不存在；`403` |
+| PATCH | `/api/schedules/{index}` | `{"enabled": true 或 false}` | `200`，状态；仅切换启用状态，写回配置并同步 | `400` 缺少布尔 `enabled`；`404` 下标不存在；`403` |
 | DELETE | `/api/schedules/{index}` | 无 | `200`，状态；删除并写回配置 | `404` 下标不存在；路径参数非整数由框架拒绝；`403` |
 | POST | `/api/shutdown` | 无（请求体忽略） | `200 {"ok":true,"message":"Lumen 正在停止"}`；GUI 模式同时置位 `GuiSignals.quit` 并唤醒后台退出流程 | `403` |
 
@@ -500,18 +550,18 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 | 字段 | 含义 |
 | --- | --- |
 | `version`, `pid`, `port`, `now`, `started_at`, `uptime_seconds`, `updated_at` | 版本、进程 PID、**实际绑定**的内部 API 端口、本地时间与启动/最近更新时间 |
-| `on`, `desired_on`, `in_sync`, `brightness`, `color` | 最近成功应用的开灯状态、当前期望状态、后端是否正常且已同步、亮度与规范色值 |
-| `mode`, `override`, `auto_on` | `auto`/`manual`；`override` 为 `null`/`"on"`/`"off"`；当前自动目标布尔值 |
-| `current_event`, `next_event` | 最近/下一次定时点（`name`、`action`、`at`、`date`、`time`、`action_label`、`in_seconds`；`next_event` 另有 `in_human`） |
-| `schedules[]` | `index`、`name`、`action`、`at`、`days`、`days_label`、`enabled`、`is_next` |
+| `on`, `auto_on`, `desired_on`, `in_sync`, `brightness`, `color` | `on`：最近成功应用帧的汇总（至少一台受接管设备目标点亮）；`auto_on`：纯自动计划下是否至少一台目标点亮；`desired_on`：当前有效目标（手动接管时取手动值，否则自动计划）下是否至少一台目标点亮；`in_sync`：`backend_ok` 且最近成功应用的完整帧（含每设备 `device_power`、点亮时的颜色/亮度）等于当前目标帧；全局亮度与规范色值 |
+| `mode`, `override` | `auto`/`manual`；`override` 为 `null`/`"on"`/`"off"` |
+| `current_event`, `next_event` | 最近/下一次定时点（`index`、`name`、`action`、`at`、`date`、`time`、`action_label`、`targets`、`targets_label`、`in_seconds`；`next_event` 另有 `in_human`） |
+| `schedules[]` | `index`、`name`、`action`、`action_label`、`at`、`days`、`days_label`、`enabled`、`is_next`、`targets`、`targets_label` |
 | `backend` | `kind`、`label`、`endpoint`、`ok`、`error`、`mock`、`device_count`、`selected_device_count`、`led_count`、`managed`、`managed_pid` |
-| `devices[]` | 全部发现到的设备（含未接管）：`name`、`vendor`、`kind`、`leds`、`selected`（结合全局规则与单设备 `enabled` 后的最终接管状态）、`scheme`（`"inherit"`/`"custom"`/`"off"`）、`scheme_color`（仅 `custom` 时为 `#RRGGBB`，否则 `null`）、`scheme_brightness`（仅 `custom` 时为 1–100，否则 `null`）；未接管设备 `scheme` 固定为 `inherit` |
+| `devices[]` | 全部发现到的设备（含未接管）：`name`、`vendor`、`kind`、`leds`、`selected`（结合全局规则与单设备 `enabled` 后的最终接管状态）、`scheme`（`"inherit"`/`"custom"`/`"off"`）、`scheme_color`（仅 `custom` 时为 `#RRGGBB`，否则 `null`）、`scheme_brightness`（仅 `custom` 时为 1–100，否则 `null`）；未接管设备 `scheme` 固定为 `inherit`。仅 `selected=true` 的条目另带 `auto_on`（该设备纯自动计划目标）与 `desired_on`（手动接管时统一为手动开/关，否则等于该设备 `auto_on`）；二者是计划/手动开关目标，方案 `off` 仍会让最终 LED 写黑 |
 | `logs[]` | 最新 80 条 `{time, message}`（新的在前） |
 | `paths` | 当前 `config`、`state`、`log` 路径 |
 
 CLI `lumen status --json` 会在 HTTP 状态基础上追加 `autostart: {installed, mechanism, detail}`。`backend.managed_pid` 仅在本次进程自己拉起 OpenRGB 并持有子进程句柄时非 `null`。
 
-逐台接管/独立方案没有新增 HTTP 路由：原生界面在后台线程直接调用 `Core::set_device_enabled_at` 与 `Core::set_device_scheme_at`；其它程序如需同样效果可编辑 `[[backend.device_settings]]` 等待热重载，或重新加载配置。`devices[]` 来自最近一次成功应用/发现的快照，因此 `selected`、`scheme*` 与界面/`lumen devices` 的最终结果一致。
+逐台接管/独立方案没有新增 HTTP 路由：原生界面在后台线程直接调用 `Core::set_device_enabled_at` 与 `Core::set_device_scheme_at`；其它程序如需同样效果可编辑 `[[backend.device_settings]]` 等待热重载，或重新加载配置。`devices[]` 来自最近一次成功应用/发现的快照，因此 `selected`、`scheme*` 与界面/`lumen devices` 的最终结果一致。定时规则编辑新增 `PUT /api/schedules/{index}`（调用 `Core::update_schedule_at`），`POST` 仍只追加、`PATCH` 仍只改启用、`DELETE` 删除；CLI 目前只有 `schedule add --targets`，没有 `schedule edit` 子命令。`targets_label` 摘要规则：空 targets → “全部设备”；1–2 项用顿号连接；超过 2 项 → “首项 等 N 台设备”。
 
 ### 8.3 安全设计
 
@@ -554,33 +604,34 @@ CLI `lumen status --json` 会在 HTTP 状态基础上追加 `autostart: {install
 
 `cargo test` 运行各模块单元测试与 `tests/e2e.rs` 集成测试：
 
-- **单元测试（当前 62 个）**：
-  - 定时引擎：默认跨夜、睡眠补齐、仅工作日规则周末保持熄灭与周一恢复、无规则默认点亮、同分钟熄灭优先、事件键名称不变/动作变化、解析与规范化、重复星期拒绝等。
+- **单元测试（当前 65 个，全部通过）**：
+  - 定时引擎：默认跨夜、睡眠补齐、仅工作日规则周末保持熄灭与周一恢复、无规则默认点亮、同分钟熄灭优先、事件键名称不变/动作变化、解析与规范化、重复星期拒绝；`targets` 匹配设备名/`厂商 名称` 通配符、空 targets=全部；`build_schedule` 校验并规范化 targets（排序、重复/空/超长/超过 64 项拒绝）；`evaluate_for_device` 只取适用规则、无适用规则默认点亮。
   - 配置：默认配置 TOML 往返、内置 `EXAMPLE_TOML` 校验、非法颜色/亮度/时间/重名/空星期拒绝、通配符、颜色缩放、日期序列化；默认只接管主板/机箱等六类（显卡、内存、键盘、手柄不接管）；`device_settings` 的 `enabled` 强制纳入/排除、自定义方案与通配符匹配；重复 key、空 key/类别、非法颜色或亮度（含 `mode=inherit/off`）被拒绝；`device_settings` 序列化往返。
-  - 核心状态机（Mock + 临时目录）：自动/手动切换与真实到点恢复、手动值等于自动目标时不进入手动、toggle、恢复自动、新增规则不误清手动接管、增删启停不靠事件键结束手动接管、新增已过去的规则不会翻转手动熄灭且次日真实到点才结束、非法/重复规则无副作用、亮度/颜色持久化与熄灭时不重写、空文件忽略、连续两次相同哈希才热重载、坏配置保留旧值并修复恢复、状态往返与状态 JSON 结构；逐台接管内存条、设自定义 `#FF8800/55%`、切到保持熄灭、取消风扇接管，验证状态字段、配置落盘、全局颜色/亮度不变、日志走“设备接管范围/独立灯光方案已更新”而非“切换灯光后端”。
+  - 核心状态机（Mock + 临时目录）：自动/手动切换与真实到点恢复、toggle、恢复自动、规则新增/编辑/启停/删除不误清手动接管且不伪装成到点、新增已过去的规则不会翻转手动熄灭且次日真实到点才结束、非法/重复规则无副作用、亮度/颜色持久化与熄灭时不重写、空文件忽略、连续两次相同哈希才热重载、坏配置保留旧值并修复恢复、状态往返与状态 JSON 结构；**定向定时与编辑**（全局 23:30 Off + 仅针对风扇的 22:30 Off：到 22:30 仅风扇 `auto_on/desired_on=false`、主板仍亮、汇总 `on=true`、25 颗总 LED 中仅写非熄设备；`update_schedule_at` 改名/改 targets 为仅主板后风扇恢复亮、主板目标灭、配置落盘、`schedules[].targets` 更新；随后手动关灯使全部受接管设备 `desired_on=false`、`mode=manual`；手动期间再编辑规则仍保持 override；恢复自动后按定向规则主板亮/风扇灭；重名（与其他规则同名）与越界下标被拒绝且原规则不变）；逐台接管内存条、设自定义 `#FF8800/55%`、切到保持熄灭、取消风扇接管，验证状态字段、配置落盘、全局颜色/亮度不变、日志走“设备接管范围/独立灯光方案已更新”而非“切换灯光后端”。
   - OpenRGB 后端：内置 `FakeServer`（真实 TCP 套接字的假 SDK 服务端）验证帧，覆盖控制器/模式解析、只读 discover 不写硬件、Direct 选择与逐灯缩放、设备亮度拉满、熄灭写全黑、无 Direct 时回退逐灯模式、无可控模式时报设备名且不写任何模式/LED、include/exclude 仅写选中设备、连接失败错误。
   - OpenRGB 托管：本机地址判断、默认关闭、远程主机不拉起并报错去重、缺失可执行文件只报告一次且不启动、健康时不拉起、指数退避序列等。
   - 本地 API：`host_allowed` 仅允许回环 Host 与实际端口、`allowed_origins` 仅回环源等。
   - 其他：Mock 后端（默认只接管主板与机箱风扇 72 LED、内存条显式纳入并自定义、`include` 在白名单时清空 `include_kinds`、显式 `enabled=false` 排除默认设备、无接管时报错）、自启命令行引号与 `gui --minimized`、自启状态返回、HTTP 客户端响应解析（Content-Length/chunked/错误/不可用/溢出保护）、`GuiSignals` 一次性 show 与粘性 quit、Windows 标准句柄分离安全性等。
-- **集成测试（当前 7 个，`tests/e2e.rs`）**：只使用 Mock 后端、`target/test-tmp` 下独立临时目录与随机端口。前 6 个以**无界面 `lumen daemon`** 运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、CLI schedule CRUD 及离线/在线路径、配置热重载（有效/坏配置/空文件/修复恢复）、HTTP 端点及校验（含无界面模式下 `/api/gui/show` 返回 409）、`stop` 停止并释放端口等，每个 daemon 由 Drop guard 兜底关闭。第 7 个测试用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式的 `/api/gui/show` 一次性信号、Host/Origin/Sec-Fetch-Site 防护（含 CLI 与同源请求不被误伤），以及 `/api/shutdown` 后后台线程无需 GUI 循环也能自行退出并释放端口。**不调用 `install`/`uninstall`，不创建原生窗口，不触碰真实硬件。**
+- **集成测试（当前 7 个，`tests/e2e.rs`；v0.2.0 上全部通过）**：只使用 Mock 后端、`target/test-tmp` 下独立临时目录与随机端口。前 6 个以**无界面 `lumen daemon`** 运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、CLI schedule CRUD 及离线/在线路径、配置热重载（有效/坏配置/空文件/修复恢复）、HTTP 端点及校验（含无界面模式下 `/api/gui/show` 返回 409）、`stop` 停止并释放端口等，每个 daemon 由 Drop guard 兜底关闭。第 7 个测试用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式的 `/api/gui/show` 一次性信号、Host/Origin/Sec-Fetch-Site 防护（含 CLI 与同源请求不被误伤），以及 `/api/shutdown` 后后台线程无需 GUI 循环也能自行退出并释放端口。**不调用 `install`/`uninstall`，不创建原生窗口，不触碰真实硬件。**
 
 ### 验证边界（诚实说明）
 
-- OpenRGB 线协议既有内置 **Fake OpenRGB server** 自动测试，也已在当前真实部署环境完成真实 OpenRGB 托管、主板与显卡写入验证（见下）；**其它 OpenRGB 版本、其它主板/机箱与更多真实 RGB 硬件的完整兼容性未验证**。
-- **真实部署环境已验证的事实**：OpenRGB 1.1 便携版安装于 `%LOCALAPPDATA%\Programs\OpenRGB\OpenRGB.exe`，由 Lumen 自动托管 `OpenRGB.exe --server` 稳定运行（不带 `--no-gui`）；OpenRGB 识别到主板、显卡、键盘、手柄（具体型号不公开）；默认类别策略下只接管主板（4 台中 1/4）；已用 `lumen off` / `lumen auto` 验证真实写入路径；隔离无界面测试实例连接真实 OpenRGB，对真实主板应用独立自定义方案 `#FF8800 · 60%` 并成功同步（`scheme=custom, scheme_color=#FF8800, scheme_brightness=60, in_sync=true`），随后停止测试实例并由正式实例刷新恢复全局 `#4FC3F7 · 80%`。验证中还通过界面把显卡打开接管并重启保留配置：主板 + 显卡共 5 颗 LED，均 `scheme=inherit`、全局 `#4FC3F7 · 80%`、`in_sync=true`；键盘与手柄未接管。**尚未对键盘/手柄执行接管写入，也未在真实显卡上测试独立自定义方案，其它硬件/OpenRGB 版本未验证。**
+- OpenRGB 线协议既有内置 **Fake OpenRGB server** 自动测试，也已在当前真实部署环境完成真实 OpenRGB 托管、主板/显卡/内存写入与机箱 ARGB 灯区修复验证（见下）；**其它 OpenRGB 版本、其它主板/机箱/内存条与更多真实 RGB 硬件的完整兼容性未验证**。
+- **真实部署环境已验证的事实（v0.2.0，两条 RGB DDR5 内存条；OpenRGB 1.1 便携版 `%LOCALAPPDATA%\Programs\OpenRGB\OpenRGB.exe`，由 Lumen 以管理员权限托管 `OpenRGB.exe --server`、不带 `--no-gui`）**：安装 PawnIO 2.2.0 并重启 OpenRGB 后识别到 **6 台设备**：ASUS 主板、独立显卡、两条 `ENE DRAM` 内存（本机两条 RGB DDR5 内存条，每条 8 颗 LED）、键盘、手柄。默认六类策略仍只接管主板；用户通过设备页真实点击打开显卡接管并重启保留，配置 `[[backend.device_settings]]` 写入 `key = "ENE DRAM"`、`enabled = true`、`mode = "inherit"` 同时接管两条同名内存条。当前选中 **4/6 台**（ASUS 主板 + 独立显卡 + 两条 ENE DRAM）、**321 颗 LED**（主板 301 + 显卡 4 + 内存 16），均 `scheme=inherit`、跟随全局 `#4FC3F7`、亮度按用户设置为 **100%**、`in_sync=true`；键盘与 手柄未接管。已用 `lumen off` / `lumen auto` 验证真实写入；主板三个 `Addressable RGB Header` 原被报告 0 颗 LED，经 OpenRGB ResizeZone 各设 100 后主板为 301 颗（1+100+100+100），`lumen off` 写黑后用户确认机箱灯正常熄灭，OpenRGB 重启后灯区长度仍为 100/100/100。隔离无界面测试实例连接真实 OpenRGB，对真实主板应用独立自定义方案 `#FF8800 · 60%` 并成功同步（`scheme=custom, scheme_color=#FF8800, scheme_brightness=60, in_sync=true`），随后恢复全局；当前正式实例为 `#4FC3F7`、亮度 100%。**正式 v0.2.0 实例本地 API 实测**：POST 新增定向 `ENE DRAM` 规则（`targets`/`targets_label` 正确）；PUT 编辑已有规则（改名/时间/星期/启停/多 targets）成功；DELETE 删除后恢复原 2 条规则且 `in_sync=true`，测试规则已清理、无残留。**尚未验证**其它内存品牌/型号、键盘/手柄接管写入、显卡独立自定义方案、其它硬件/OpenRGB 版本。
 - **Windows 计划任务 / Linux systemd 的验证边界**：自动化测试不调用 `install`/`uninstall`。本机正式安装时 `install` 已成功注册登录计划任务 `Lumen Lighting Daemon`（`State=Ready`、`RunLevel=Highest`、动作 `lumen.exe --config ... gui --minimized`）并移除了旧 HKCU Run 值；但**本次没有注销/重启实测登录自动触发**。HKCU Run 普通权限回退路径此前已在 `%LOCALAPPDATA%` 副本上人工烟测通过（写入与移除）；Linux systemd 用户服务未验证。
-- **原生 GUI / 托盘已在实机验证的事实**：窗口真实启动，`docs/screenshot-native.png` 已更新为新版真实 OpenRGB 后端截图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台）；窗口、中文字体与四个视图的基础布局正常。**收托盘新实现**：对窗口执行 `CloseMainWindow`（`WM_CLOSE`）后，进程仍存活且 `Responding=true`，窗口被最小化并带 `WS_EX_TOOLWINDOW` 工具窗口样式，任务栏不显示 Lumen 图标，CPU 空闲、WS 约 2 MB；运行 `lumen open` 后恢复 `WS_EX_APPWINDOW`、执行 `SW_RESTORE` 并置前，任务栏图标与标题恢复、`Responding=true`。**`--minimized` 启动**实测处于最小化/工具窗口状态（iconic、扩展样式 `0x190`）、CPU 约 0.02 秒 / 4 秒、本机 API 正常，`lumen open` 可恢复。`/api/gui/show`、连续收托盘→显示多次、托盘最小化状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与「应用方案/取消」布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为测试数据）；真实 OpenRGB 的逐台接管/独立方案底层链路由 62 个单元测试、上述真实 主板自定义方案测试，以及本次用户通过界面真实点击打开 独立显卡 接管、重启后保留配置并与主板一起按全局颜色点亮（5 LED、`in_sync=true`）验证。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（收托盘流程通过 `CloseMainWindow`/`WM_CLOSE` 实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
+- **原生 GUI / 托盘已在实机验证的事实**：窗口真实启动，`docs/screenshot-native.png` 保留为真实 OpenRGB 后端示意图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台；不是临时 v0.1.0 文案构建的截图）；窗口、中文字体与四个视图的基础布局正常。**收托盘新实现**：对窗口执行 `CloseMainWindow`（`WM_CLOSE`）后，进程仍存活且 `Responding=true`，窗口被最小化并带 `WS_EX_TOOLWINDOW` 工具窗口样式，任务栏不显示 Lumen 图标，CPU 空闲、WS 约 2 MB；运行 `lumen open` 后恢复 `WS_EX_APPWINDOW`、执行 `SW_RESTORE` 并置前，任务栏图标与标题恢复、`Responding=true`。**`--minimized` 启动**实测处于最小化/工具窗口状态（iconic、扩展样式 `0x190`）、CPU 约 0.02 秒 / 4 秒、本机 API 正常，`lumen open` 可恢复。`/api/gui/show`、连续收托盘→显示多次、托盘最小化状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与「应用方案/取消」布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为测试数据）；真实 OpenRGB 的逐台接管/独立方案底层链路由 65 个单元测试、上述真实主板自定义方案测试，以及用户通过界面真实点击打开独立显卡接管、重启后保留配置并与主板一起按全局颜色点亮验证。**v0.2.0 新界面验证**：规则编辑按钮/多选适用设备选择器、离线/未知 target 警示行，以及 HSV 调色盘（色轮/明度/实时 HEX 预览/收起不绘制）已集成到最终 `src/gui.rs`；其下层 targets 校验/匹配、`update_schedule_at`、每设备求值与手动覆盖逻辑由 65 个单元测试覆盖，native-ui 在隔离 Mock 实例验证了这些新界面的布局与交互（临时构建截图显示 v0.1.0 文案，不作为正式截图引用），真实 GUI 用户确认 ARGB 关灯正常。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（收托盘流程通过 `CloseMainWindow`/`WM_CLOSE` 实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
 - 开发环境注意：在受限策略下，源码目录等受限位置构建的未签名原生程序写入 `%APPDATA%` 或注册表可能被拒绝；把 exe 复制到 `%LOCALAPPDATA%\Programs\Lumen` 运行是已验证可用的方式，也是内置测试把临时目录放在 `target/test-tmp` 的原因之一。
 
 ## 11. 已知限制
 
-- 每台被接管设备只支持**单一静态颜色**（可跟随全局、独立自定义颜色/亮度，或在全局开灯时保持熄灭）+ 软件亮度 + 定时/手动全局 on/off；**不支持**硬件灯效、音乐律动、多区渐变、逐 LED 图案或同一设备内多色。应用时会把被接管设备切到 Direct（或逐灯）模式，可能覆盖厂商软件当前灯效。
-- “关闭”是写全黑，不是切断主板 5V ARGB 供电或电源；待机供电、设备固件行为与厂商软件抢占不在 Lumen 控制范围。
+- 每台被接管设备只支持**单一静态颜色**（可跟随全局、独立自定义颜色/亮度，或在全局开灯时保持熄灭）+ 软件亮度 + 按设备定向的定时/手动 on/off；**不支持**硬件灯效、音乐律动、多区渐变、逐 LED 图案或同一设备内多色。应用时会把被接管设备切到 Direct（或逐灯）模式，可能覆盖厂商软件当前灯效。调色盘拖动只更新预览/HEX，需显式应用；规则 `targets` 按名称/通配符匹配，无法区分同名设备（两条 `ENE DRAM` 同时生效），也不支持按 OpenRGB 控制器下标指定规则目标。
+- “关闭”是写全黑，不是切断主板 5V ARGB 供电或电源；待机供电、设备固件行为与厂商软件抢占不在 Lumen 控制范围。**ARGB 灯区 LED 数量的边界**：Lumen 只写 OpenRGB 实际报告的 LED；若 ARGB 接口报告 0 颗，需在 OpenRGB 中 Resize Zones（本次三个接口各 100、上限 500），Lumen 当前不自动猜测、不发送 ResizeZone，也不提供独立的灯带长度配置字段；OpenRGB 重置后需重新调整。
+- **内存灯（ENE DRAM 等）** 依赖 OpenRGB 支持、管理员权限与第三方 PawnIO；本机两条 RGB DDR5 内存条已验证，其它品牌/型号不保证。PawnIO 不是 Lumen 自带或自动安装的组件，需从官方来源安装/卸载。
 - 使用系统本地时间，没有时区/夏令时专用处理；系统时间错误会直接影响定时。
 - 未接入系统睡眠/唤醒通知；调度以 300 ms 轮询，睡眠期间不执行，唤醒/启动后按最近一次已发生触发一次补齐。
 - 仅内置 OpenRGB 与 Mock 两种后端；不直接驱动 USB/SMBus/EC 或厂商私有 SDK。OpenRGB 必须支持设备且设备需有 Direct 或带逐灯标志的模式；否则只能在 `exclude` 中排除。
 - `manage_server` 仅支持本机 OpenRGB；远程 SDK Server 需自行保持运行；Lumen 不安装 OpenRGB 或其驱动。
 - 退出/卸载 Lumen 不结束托管的 OpenRGB 进程，需要时手动退出；切换后端或热重载改后端时会结束当前 supervisor 自己拉起的旧 OpenRGB，但不会结束外部启动的进程。
 - 原生窗口/托盘是 Windows 主要路径；Linux/macOS 下托盘与窗口显示/隐藏部分依赖 egui 视口指令（非 Windows 的 Win32 显示/关闭辅助为空操作），未做与 Windows 等价的完整验证；字体缺失时中文可能显示为方块。
-- 当前 UI 不支持原地编辑已有定时规则（只能新增、启停、删除），也不提供系统托盘以外的最小化/自启设置页面；主题手动切换只在本次运行内生效。
-- 当前真实部署环境已验证 OpenRGB 1.1 托管、设备识别、默认仅接管主板、主板真实写入（含隔离实例的独立自定义方案写入与恢复）、通过界面接管独立显卡并在重启后保留配置（与主板一起按全局颜色点亮，5 LED、`in_sync=true`），以及收托盘后的 CPU/工作集优化。**尚未逐项验证**：键盘/手柄/更多设备兼容性、真实显卡的独立自定义方案、新型号/厂商硬件、新设备页全部控件的真实鼠标操作、注销重登后计划任务自动触发、Linux systemd 安装。请先在演示模式确认定时与设备方案，再在目标机器上逐步验证。当前版本 `0.1.0`，许可 MIT（见仓库 `LICENSE`）。
+- UI 已支持新增/编辑/启停/删除规则，但仍不提供规则排序、按控制器下标指定目标、或系统托盘以外的最小化/自启设置页面；主题手动切换只在本次运行内生效。
+- 当前 v0.2.0 真实部署环境已验证 OpenRGB 1.1 托管、6 台设备识别（ASUS 主板、独立显卡、两条 ENE DRAM、键盘、手柄）、默认仅接管主板、界面接管独立显卡并重启保留、同名 ENE DRAM 同时接管、当前 4/6 台 321 颗 LED 真实写入（`in_sync=true`、`#4FC3F7`、亮度 100%）、正式实例本地 API 的 POST/PUT/DELETE 定向规则编辑与清理、主板真实自定义方案、ARGB 灯区 ResizeZone 后的 301 颗 LED 全黑与机箱灯熄灭，以及收托盘后的 CPU/工作集优化。**尚未逐项验证**：键盘/手柄/更多设备及内存兼容性、真实显卡的独立自定义方案、新型号/厂商硬件、更广泛的真实鼠标逐项点击（调色盘/规则编辑/多选布局已由 native-ui 隔离 Mock 验证）、注销重登后计划任务自动触发、Linux systemd 安装。请先在演示模式确认定向规则、设备方案与调色盘，再在目标机器上逐步验证。当前版本 `0.2.0`，许可 MIT（见仓库 `LICENSE`）。

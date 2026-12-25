@@ -127,6 +127,12 @@ struct MomentSnap {
     date: String,
     time: String,
     in_seconds: i64,
+    /// 规则适用设备（空 = 全部受接管设备）。
+    #[serde(default)]
+    targets: Vec<String>,
+    /// 后端生成的适用范围摘要（全部设备 / 设备名 / … 等 N 台设备）。
+    #[serde(default)]
+    targets_label: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -140,6 +146,15 @@ struct ScheduleSnap {
     days_label: String,
     enabled: bool,
     is_next: bool,
+    /// 触发星期（"mon".."sun"），编辑规则时回填表单。
+    #[serde(default)]
+    days: Vec<String>,
+    /// 规则适用设备（空 = 全部受接管设备）。
+    #[serde(default)]
+    targets: Vec<String>,
+    /// 后端生成的适用范围摘要。
+    #[serde(default)]
+    targets_label: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -175,6 +190,12 @@ struct DeviceSnap {
     /// 仅 custom 时存在：独立亮度 1..=100。
     #[serde(default)]
     scheme_brightness: Option<u8>,
+    /// 仅 selected=true 的设备存在：按定时规则这台设备当前自动应亮/应灭。
+    #[serde(default)]
+    auto_on: Option<bool>,
+    /// 仅 selected=true 的设备存在：考虑手动接管后这台设备实际应亮/应灭。
+    #[serde(default)]
+    desired_on: Option<bool>,
 }
 
 /// 一台已接管设备的本地编辑草稿（实时轮询不会覆盖正在编辑的内容）。
@@ -192,6 +213,10 @@ struct DeviceDraft {
     seed: (String, String, u8),
     /// 卡片内的校验/应用错误。
     error: Option<String>,
+    /// 该设备的调色盘是否展开（与草稿一起保留，不因轮询刷新而收起）。
+    wheel_open: bool,
+    /// 调色盘本地状态（色轮 HSV + 上次同步的十六进制值）。
+    wheel: WheelState,
 }
 
 fn scheme_mode(value: &str) -> DeviceSchemeMode {
@@ -1006,6 +1031,338 @@ fn format_uptime(secs: i64) -> String {
 // 图标（全部用 egui painter 矢量绘制，不依赖图标字体）
 // ===========================================================================
 
+// ===========================================================================
+// HSV 调色盘（自绘色轮 + 明度滑条，不引入新依赖）
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hsv {
+    /// 色相 0..360（度）。
+    h: f32,
+    /// 饱和度 0..1。
+    s: f32,
+    /// 明度 0..1。
+    v: f32,
+}
+
+impl Default for Hsv {
+    fn default() -> Self {
+        Self { h: 0.0, s: 0.0, v: 1.0 }
+    }
+}
+
+/// 调色盘的本地编辑状态：只影响颜色输入框与预览，不直接写 Core。
+#[derive(Clone, Debug, Default)]
+struct WheelState {
+    hsv: Hsv,
+    /// 最近一次与 hsv 对应的十六进制值（用于发现输入框/预设颜色被改成了别的颜色并同步色轮）。
+    hex: String,
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let hh = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - ((hh % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match hh as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn hsv_to_color(hsv: Hsv) -> Color32 {
+    let (r, g, b) = hsv_to_rgb(hsv.h, hsv.s, hsv.v);
+    Color32::from_rgb(r, g, b)
+}
+
+fn hsv_to_hex(hsv: Hsv) -> String {
+    let (r, g, b) = hsv_to_rgb(hsv.h, hsv.s, hsv.v);
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> Hsv {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let h = if d <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        60.0 * (((gf - bf) / d) % 6.0)
+    } else if (max - gf).abs() <= 1e-6 {
+        60.0 * ((bf - rf) / d + 2.0)
+    } else {
+        60.0 * ((rf - gf) / d + 4.0)
+    };
+    Hsv {
+        h: h.rem_euclid(360.0),
+        s: if max <= 1e-6 { 0.0 } else { (d / max).clamp(0.0, 1.0) },
+        v: max.clamp(0.0, 1.0),
+    }
+}
+
+/// 十六进制 → 色轮用 HSV。纯黑（V=0）时把 V 提升为 1，避免色轮整块黑色无法取色；
+/// 其他暗色保留原 V，拖动色相/饱和度不会把暗色变亮。
+fn hsv_seed_from_hex(hex: &str) -> Option<Hsv> {
+    let c = parse_hex_color(hex)?;
+    let mut hsv = rgb_to_hsv(c.r(), c.g(), c.b());
+    if hsv.v <= 1e-4 {
+        hsv.v = 1.0;
+    }
+    Some(hsv)
+}
+
+impl WheelState {
+    /// 从给定颜色初始化调色盘（无效颜色回退到默认：红相、白、V=1）。
+    fn from_hex_seed(hex: &str) -> Self {
+        let hsv = hsv_seed_from_hex(hex).unwrap_or_default();
+        Self { hsv, hex: normalize_hex(hex).unwrap_or_default() }
+    }
+
+    /// 输入框/预设把颜色改成了另一个合法十六进制值时同步色轮位置（无效文本保持色轮现状）。
+    fn sync_from_input(&mut self, input: &str) {
+        if let Some(hex) = normalize_hex(input) {
+            if !hex.eq_ignore_ascii_case(&self.hex) {
+                if let Some(hsv) = hsv_seed_from_hex(&hex) {
+                    self.hsv = hsv;
+                }
+                self.hex = hex;
+            }
+        }
+    }
+}
+
+/// 自绘调色盘面板：HSV 色轮（角度=色相、半径=饱和度）+ 明度 V 滑条 + 实时 HEX/HSV 预览。
+/// 只修改 state 与 color_input，不写 Core；返回 true 表示用户本帧改动了颜色。
+fn color_wheel_panel(ui: &mut Ui, pal: &Palette, fill: Color32, state: &mut WheelState, color_input: &mut String, enabled: bool) -> bool {
+    state.sync_from_input(color_input);
+    let mut changed = false;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, pal.divider))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add(egui::Label::new(RichText::new("调色盘 · 点击或拖动色轮取色").font(bold_font(12.8)).color(pal.text)));
+            let avail = ui.available_width();
+            let d = if avail < 340.0 { 112.0 } else { 140.0 };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+
+                // ---- 色轮：所有三角形合并在一个 Mesh 中（8 环 × 64 段），只产生一次网格绘制 ----
+                let (resp, painter) = ui.allocate_painter(vec2(d, d), Sense::click_and_drag());
+                let rect = resp.rect;
+                let center = rect.center();
+                let radius = (d * 0.5 - 3.0).max(10.0);
+                let v_now = state.hsv.v.clamp(0.0, 1.0);
+                let rings = 8usize;
+                let segs = 64usize;
+                let mut mesh = egui::Mesh::default();
+                for ri in 0..=rings {
+                    let sat = ri as f32 / rings as f32;
+                    for si in 0..segs {
+                        let (pos, color) = if ri == 0 {
+                            let (r, g, b) = hsv_to_rgb(0.0, 0.0, v_now);
+                            (center, Color32::from_rgb(r, g, b))
+                        } else {
+                            let a = si as f32 / segs as f32 * std::f32::consts::TAU;
+                            let (r, g, b) = hsv_to_rgb(a.to_degrees(), sat, v_now);
+                            (center + vec2(a.cos(), a.sin()) * (radius * sat), Color32::from_rgb(r, g, b))
+                        };
+                        mesh.colored_vertex(pos, color);
+                    }
+                }
+                for ri in 0..rings {
+                    for si in 0..segs {
+                        let next = (si + 1) % segs;
+                        let s0 = (ri * segs + si) as u32;
+                        let s1 = (ri * segs + next) as u32;
+                        let o0 = ((ri + 1) * segs + si) as u32;
+                        let o1 = ((ri + 1) * segs + next) as u32;
+                        mesh.add_triangle(s0, o0, o1);
+                        mesh.add_triangle(s0, o1, s1);
+                    }
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                painter.circle_stroke(center, radius, Stroke::new(1.5, pal.card_border));
+
+                // 选中标记（深色描边 + 白环，任何底色上都清晰）
+                let sel = state.hsv.h.to_radians();
+                let sel_pos = center + vec2(sel.cos(), sel.sin()) * (radius * state.hsv.s.clamp(0.0, 1.0));
+                painter.circle_stroke(sel_pos, 7.5, Stroke::new(3.5, Color32::from_black_alpha(110)));
+                painter.circle_stroke(sel_pos, 7.5, Stroke::new(2.0, Color32::WHITE));
+                painter.circle_filled(sel_pos, 2.6, hsv_to_color(state.hsv));
+
+                let dragging = enabled && (resp.is_pointer_button_down_on() || resp.dragged() || resp.clicked());
+                let mut new_hsv: Option<Hsv> = None;
+                if dragging {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let dv = pos - center;
+                        let dist = (dv.x * dv.x + dv.y * dv.y).sqrt();
+                        let sat = (dist / radius).clamp(0.0, 1.0);
+                        let mut h = dv.y.atan2(dv.x).to_degrees();
+                        if h < 0.0 {
+                            h += 360.0;
+                        }
+                        // 关键：保持当前明度 V 不变，仅改变色相 H 与饱和度 S
+                        new_hsv = Some(Hsv { h, s: sat, v: state.hsv.v });
+                    }
+                }
+                if let Some(hsv) = new_hsv {
+                    let hex = hsv_to_hex(hsv);
+                    state.hsv = hsv;
+                    state.hex = hex.clone();
+                    *color_input = hex;
+                    changed = true;
+                }
+                if enabled && (resp.hovered() || resp.dragged()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                }
+
+                // ---- 右侧：预览 + HEX/HSV 读数 + 明度 V 滑条 ----
+                let right_w = (ui.available_width() - 2.0).max(100.0);
+                ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(right_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (prect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                        let chip = egui::Rect::from_center_size(prect.center(), vec2(34.0, 34.0));
+                        ui.painter().rect(
+                            chip,
+                            CornerRadius::same(7),
+                            hsv_to_color(state.hsv),
+                            Stroke::new(1.0, fade(pal.text, 0.2)),
+                            StrokeKind::Inside,
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(egui::Label::new(RichText::new("当前取色").font(body_font(11.5)).color(pal.text_tertiary)));
+                            ui.add(egui::Label::new(RichText::new(hsv_to_hex(state.hsv)).font(bold_font(15.0)).color(pal.text)));
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("H {:.0}° · S {:.0}% · V {:.0}%", state.hsv.h, state.hsv.s * 100.0, state.hsv.v * 100.0))
+                                .font(body_font(11.5))
+                                .color(pal.text_secondary),
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new("明度 V").font(bold_font(12.5)).color(pal.text)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(format!("{:.0}%", state.hsv.v * 100.0)).font(bold_font(12.5)).color(pal.accent)),
+                            );
+                        });
+                    });
+                    let (resp_v, new_v) = slider_range(ui, pal, state.hsv.v * 100.0, 0.0, 100.0, enabled);
+                    let _ = resp_v;
+                    if let Some(pct) = new_v {
+                        let mut hsv = state.hsv;
+                        hsv.v = (pct / 100.0).clamp(0.0, 1.0);
+                        let hex = hsv_to_hex(hsv);
+                        state.hsv = hsv;
+                        state.hex = hex.clone();
+                        *color_input = hex;
+                        changed = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("拖动只更新色值与预览；点「应用」或「应用方案」后才会写入灯光。")
+                                .font(body_font(11.3))
+                                .color(pal.text_tertiary),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        });
+    changed
+}
+
+/// 定时表单「适用设备」选项行：左侧复选框样式方块 + 文本；warn=true 用于「指定：未知设备」额外条目。
+fn target_option(ui: &mut Ui, pal: &Palette, label: &str, selected: bool, enabled: bool, warn: bool) -> Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(60.0), 30.0), Sense::click());
+        let hovered = response.hovered();
+        let bg = if warn {
+            fade(pal.warning_bg, if hovered { 1.0 } else { 0.85 })
+        } else if selected {
+            pal.accent_soft
+        } else if hovered {
+            pal.row_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let alpha = if enabled { 1.0 } else { 0.5 };
+        let p = ui.painter();
+        if bg.a() > 0 {
+            p.rect_filled(rect, CornerRadius::same(5), fade(bg, alpha));
+        }
+        let box_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), vec2(16.0, 16.0));
+        if selected {
+            let fill = if warn { pal.warning } else { pal.accent };
+            let glyph = if warn { pal.card } else { pal.on_accent };
+            p.rect_filled(box_rect, CornerRadius::same(4), fade(fill, alpha));
+            draw_icon(p, Icon::Check, box_rect.shrink(2.5), fade(glyph, alpha), fill, 1.8);
+        } else {
+            p.rect(
+                box_rect,
+                CornerRadius::same(4),
+                Color32::TRANSPARENT,
+                Stroke::new(1.5, fade(pal.control_border_hover, alpha)),
+                StrokeKind::Inside,
+            );
+        }
+        let text_left = rect.left() + 30.0;
+        let text_w = (rect.right() - text_left - 8.0).max(20.0);
+        let color = if enabled { pal.text } else { pal.text_tertiary };
+        let clip = ui
+            .clip_rect()
+            .intersect(egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_left + text_w, rect.bottom())));
+        p.with_clip_rect(clip)
+            .text(egui::pos2(text_left, rect.center().y), Align2::LEFT_CENTER, label, body_font(12.5), color);
+        if enabled && hovered {
+            let tip = if warn {
+                format!("{label} · 当前不在设备列表中，点击移除（保存规则时仍会保留）")
+            } else {
+                label.to_string()
+            };
+            response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip)
+        } else {
+            response
+        }
+    })
+    .inner
+}
+
+/// 本地计算规则适用范围摘要（与后端 targets_label 规则一致，用于后端字段缺失时的回退与提示）。
+fn schedule_targets_label(targets: &[String]) -> String {
+    if targets.is_empty() {
+        "全部设备".to_string()
+    } else if targets.len() <= 2 {
+        targets.join("、")
+    } else {
+        format!("{} 等 {} 台设备", targets[0], targets.len())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Icon {
     Grid,
@@ -1026,6 +1383,8 @@ enum Icon {
     Success,
     Leds,
     Folder,
+    Edit,
+    Palette,
 }
 
 fn draw_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: Color32, bg: Color32, sw: f32) {
@@ -1170,6 +1529,24 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: Color
         Icon::Folder => {
             let pts = vec![p(-0.82, -0.42), p(-0.28, -0.42), p(-0.1, -0.22), p(0.82, -0.22), p(0.82, 0.56), p(-0.82, 0.56), p(-0.82, -0.42)];
             painter.add(egui::Shape::line(pts, Stroke::new(sw, color)));
+        }
+        Icon::Edit => {
+            // 铅笔：沿东北方向的笔杆 + 笔尖，笔杆尾部有一道笔箍线
+            let dir = vec2(0.7071, -0.7071);
+            let nor = vec2(0.7071, 0.7071) * (0.16 * s);
+            let tip = c + vec2(-0.6, 0.6) * s;
+            let b1 = tip + dir * (0.28 * s);
+            let b2 = c + vec2(0.58, -0.58) * s;
+            painter.add(egui::Shape::line(vec![tip, b1 + nor, b2 + nor, b2 - nor, b1 - nor, tip], Stroke::new(sw, color)));
+            let g1 = b1 + dir * (0.34 * s);
+            painter.line_segment([g1 + nor, g1 - nor], Stroke::new(sw * 0.85, color));
+        }
+        Icon::Palette => {
+            painter.circle_stroke(c, 0.8 * s, stroke);
+            painter.circle_stroke(c + vec2(0.3, 0.32) * s, 0.17 * s, Stroke::new(sw * 0.9, color));
+            for (x, y) in [(-0.36, 0.26), (-0.45, -0.14), (-0.12, -0.45), (0.3, -0.3), (0.02, -0.02)] {
+                painter.circle_filled(c + vec2(x, y) * s, 0.115 * s, color);
+            }
         }
     }
 }
@@ -1402,6 +1779,11 @@ fn toggle_switch(ui: &mut Ui, pal: &Palette, on: bool, enabled: bool) -> Respons
 
 /// 自定义 WinUI 风格亮度滑条（1..=100）。返回 (响应, 本帧指针给出的新值)。
 fn slider(ui: &mut Ui, pal: &Palette, value: f32, enabled: bool) -> (Response, Option<f32>) {
+    slider_range(ui, pal, value, 1.0, 100.0, enabled)
+}
+
+/// 通用 WinUI 风格滑条（min..=max，如明度 V 用 0..=100）。返回 (响应, 本帧指针给出的新值)。
+fn slider_range(ui: &mut Ui, pal: &Palette, value: f32, min: f32, max: f32, enabled: bool) -> (Response, Option<f32>) {
     ui.add_enabled_ui(enabled, |ui| {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 28.0), Sense::click_and_drag());
         let pad = 11.0;
@@ -1411,11 +1793,11 @@ fn slider(ui: &mut Ui, pal: &Palette, value: f32, enabled: bool) -> (Response, O
         if response.is_pointer_button_down_on() || response.dragged() || response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                new_value = Some(1.0 + t * 99.0);
+                new_value = Some(min + t * (max - min));
             }
         }
-        let shown = new_value.unwrap_or(value).clamp(1.0, 100.0);
-        let t = (shown - 1.0) / 99.0;
+        let shown = new_value.unwrap_or(value).clamp(min, max);
+        let t = if max > min { (shown - min) / (max - min) } else { 0.0 };
         let cy = rect.center().y;
         let alpha = if enabled { 1.0 } else { 0.45 };
         let track_rect = egui::Rect::from_min_max(egui::pos2(x0, cy - 2.0), egui::pos2(x1, cy + 2.0));
@@ -1712,6 +2094,13 @@ struct LumenApp {
     schedule_days: [bool; 7],
     schedule_enabled: bool,
     schedule_error: Option<String>,
+    /// 定时表单：适用设备（空 = 全部受接管设备；非空 = 设备名列表，保留未发现/通配符 target）。
+    schedule_targets: Vec<String>,
+    /// 定时表单：正在编辑的规则 (index, 开始编辑时的规则名)；None 表示新增模式。
+    editing_schedule: Option<(usize, String)>,
+    /// 概览颜色：调色盘是否展开与其本地状态（只影响 color_input/预览，不直接写 Core）。
+    color_wheel_open: bool,
+    color_wheel: WheelState,
     detected_openrgb: Option<PathBuf>,
     confirm_mock: bool,
     /// 设备页：按设备名维护的自定义方案草稿。
@@ -1764,6 +2153,7 @@ impl LumenApp {
 
         let color_input = if snapshot.color.is_empty() { "#005FB8".to_string() } else { snapshot.color.clone() };
         let detected_openrgb = lumen::backend::openrgb_service::resolve_openrgb_executable("");
+        let color_wheel = WheelState::from_hex_seed(&color_input);
 
         Ok(Self {
             core,
@@ -1801,6 +2191,10 @@ impl LumenApp {
             schedule_days: [true; 7],
             schedule_enabled: true,
             schedule_error: None,
+            schedule_targets: Vec::new(),
+            editing_schedule: None,
+            color_wheel_open: false,
+            color_wheel,
             detected_openrgb,
             confirm_mock: false,
             device_drafts: HashMap::new(),
@@ -1922,9 +2316,13 @@ impl LumenApp {
                         Ok(msg) => {
                             self.global_error = None;
                             self.notice = Some((msg, Instant::now()));
-                            // 设备接管/方案操作成功：丢弃该设备的本地草稿，下一帧按 Core 最新状态重建（自定义值已规范化）。
+                            // 设备接管/方案操作成功：把该设备草稿标记为干净；下一次同步会按 Core 最新状态重建色值/方案
+                            // （保留 wheel_open，让调色盘在「应用方案」后保持展开；不覆盖失败的草稿）。
                             if let Some(name) = pending_device {
-                                self.device_drafts.remove(&name);
+                                if let Some(draft) = self.device_drafts.get_mut(&name) {
+                                    draft.dirty = false;
+                                    draft.error = None;
+                                }
                             }
                         }
                         Err(err) => {
@@ -1970,9 +2368,10 @@ impl LumenApp {
                     if draft.seed != seed && !draft.dirty {
                         draft.seed = seed;
                         draft.selected_mode = mode;
-                        draft.color_input = seed_color;
+                        draft.color_input = seed_color.clone();
                         draft.brightness = seed_brightness;
                         draft.error = None;
+                        draft.wheel = WheelState::from_hex_seed(&seed_color);
                     }
                 }
                 None => {
@@ -1980,11 +2379,13 @@ impl LumenApp {
                         dev.name.clone(),
                         DeviceDraft {
                             selected_mode: mode,
+                            wheel: WheelState::from_hex_seed(&seed_color),
                             color_input: seed_color,
                             brightness: seed_brightness,
                             dirty: false,
                             seed,
                             error: None,
+                            wheel_open: false,
                         },
                     );
                 }
@@ -2090,6 +2491,81 @@ impl LumenApp {
         }
     }
 
+    /// 重置定时表单为「新增」默认值并退出编辑态。
+    fn reset_schedule_form(&mut self) {
+        self.editing_schedule = None;
+        self.schedule_name.clear();
+        self.schedule_time = "23:30".to_string();
+        self.schedule_action_on = false;
+        self.schedule_days = [true; 7];
+        self.schedule_enabled = true;
+        self.schedule_targets.clear();
+        self.schedule_error = None;
+    }
+
+    fn cancel_schedule_edit(&mut self) {
+        self.reset_schedule_form();
+    }
+
+    /// 用一条已有规则回填右侧表单并进入编辑模式。
+    fn start_edit_schedule(&mut self, s: &ScheduleSnap) {
+        self.editing_schedule = Some((s.index, s.name.clone()));
+        self.schedule_name = s.name.clone();
+        self.schedule_time = s.at.clone();
+        self.schedule_action_on = s.action == "on";
+        self.schedule_days = [false; 7];
+        for d in &s.days {
+            if let Some(day) = Day::parse(d) {
+                let idx = match day {
+                    Day::Mon => 0,
+                    Day::Tue => 1,
+                    Day::Wed => 2,
+                    Day::Thu => 3,
+                    Day::Fri => 4,
+                    Day::Sat => 5,
+                    Day::Sun => 6,
+                };
+                self.schedule_days[idx] = true;
+            }
+        }
+        self.schedule_enabled = s.enabled;
+        self.schedule_targets = s.targets.clone();
+        self.schedule_error = None;
+    }
+
+    /// 点击「适用设备」里的某台设备：当前为「全部设备」时切换为「仅选该设备」；否则切换该设备选中状态；
+    /// 若取消后列表为空，自动回到「全部设备」。
+    fn toggle_schedule_target(&mut self, name: &str) {
+        if self.schedule_targets.is_empty() {
+            self.schedule_targets.push(name.to_string());
+        } else if let Some(pos) = self.schedule_targets.iter().position(|t| t.eq_ignore_ascii_case(name)) {
+            self.schedule_targets.remove(pos);
+        } else {
+            self.schedule_targets.push(name.to_string());
+        }
+        self.schedule_error = None;
+    }
+
+    /// 每帧（定时页）核对正在编辑的规则是否仍在列表中：索引变化时按原规则名重新定位；
+    /// 规则被删除（或列表变化后再也找不到）则退出编辑态并重置表单。
+    fn reconcile_schedule_edit(&mut self) {
+        let Some((idx, name)) = self.editing_schedule.clone() else {
+            return;
+        };
+        let schedules = self.snapshot.schedules.clone();
+        if let Some(s) = schedules.get(idx) {
+            if s.index == idx && s.name.eq_ignore_ascii_case(&name) {
+                return;
+            }
+        }
+        if let Some(s) = schedules.iter().find(|s| s.name.eq_ignore_ascii_case(&name)) {
+            self.editing_schedule = Some((s.index, name));
+        } else {
+            self.reset_schedule_form();
+            self.notice = Some((format!("正在编辑的规则「{name}」已不存在，已退出编辑模式。"), Instant::now()));
+        }
+    }
+
     fn submit_schedule(&mut self) {
         let name = self.schedule_name.trim().to_string();
         if name.is_empty() {
@@ -2111,17 +2587,64 @@ impl LumenApp {
             self.schedule_error = Some("请至少选择一个重复星期（一 至 日）。".to_string());
             return;
         }
-        let action = if self.schedule_action_on { Action::On } else { Action::Off };
-        let draft = ScheduleDraft { name, action, at, days, enabled: self.schedule_enabled };
-        match self.core_try(move |core| core.add_schedule_at(draft, Local::now())) {
-            Ok(added) => {
-                self.schedule_error = None;
-                self.global_error = None;
-                self.schedule_name.clear();
-                self.notice = Some((format!("已添加定时「{}」：{} {}", added.name, added.at, added.action.label_cn()), Instant::now()));
+        // 适用设备：去空白并按名称去重（忽略大小写）；空列表 = 全部受接管设备。未发现/通配符 target 原样保留。
+        let mut targets: Vec<String> = Vec::new();
+        for t in &self.schedule_targets {
+            let t = t.trim();
+            if t.is_empty() {
+                continue;
             }
-            Err(err) => {
-                self.schedule_error = Some(err);
+            if !targets.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                targets.push(t.to_string());
+            }
+        }
+        if targets.len() > 64 {
+            self.schedule_error = Some("一条定时规则最多指定 64 台设备，请减少适用设备。".to_string());
+            return;
+        }
+        let action = if self.schedule_action_on { Action::On } else { Action::Off };
+        let draft = ScheduleDraft { name, action, at, days, enabled: self.schedule_enabled, targets };
+        let editing = self.editing_schedule.clone();
+        if let Some((index, _)) = editing {
+            // 编辑已有规则：调用 update_schedule_at，成功后退出编辑态并重置表单；失败保留输入与错误提示。
+            match self.core_try(move |core| core.update_schedule_at(index, draft, Local::now())) {
+                Ok(updated) => {
+                    self.reset_schedule_form();
+                    self.global_error = None;
+                    self.notice = Some((
+                        format!(
+                            "已保存定时「{}」：{} {} · 适用：{}",
+                            updated.name,
+                            updated.at,
+                            updated.action.label_cn(),
+                            schedule_targets_label(&updated.targets)
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    self.schedule_error = Some(err);
+                }
+            }
+        } else {
+            match self.core_try(move |core| core.add_schedule_at(draft, Local::now())) {
+                Ok(added) => {
+                    self.reset_schedule_form();
+                    self.global_error = None;
+                    self.notice = Some((
+                        format!(
+                            "已添加定时「{}」：{} {} · 适用：{}",
+                            added.name,
+                            added.at,
+                            added.action.label_cn(),
+                            schedule_targets_label(&added.targets)
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    self.schedule_error = Some(err);
+                }
             }
         }
     }
@@ -2470,6 +2993,18 @@ impl LumenApp {
             ui.horizontal(|ui| {
                 ui.add(egui::Label::new(RichText::new("颜色").font(bold_font(14.0)).color(pal.text)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let wheel_label = if self.color_wheel_open { "收起调色盘" } else { "调色盘" };
+                    if button(ui, pal, BtnKind::Standard, wheel_label, Some(Icon::Palette), !busy).clicked() {
+                        if !self.color_wheel_open {
+                            // 打开时从当前输入框（合法则用其 HSV）初始化；否则回退到当前实际颜色/默认色
+                            let seed = normalize_hex(&self.color_input)
+                                .or_else(|| normalize_hex(&snap.color))
+                                .unwrap_or_else(|| "#4FC3F7".to_string());
+                            self.color_wheel = WheelState::from_hex_seed(&seed);
+                        }
+                        self.color_wheel_open = !self.color_wheel_open;
+                    }
+                    ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("当前 {}", snap.color.to_ascii_uppercase())).font(body_font(12.0)).color(pal.text_secondary),
@@ -2488,6 +3023,7 @@ impl LumenApp {
                             Ok(()) => {
                                 self.global_error = None;
                                 self.color_error = None;
+                                self.color_input = hex.to_string();
                                 self.notice = Some((format!("颜色已设为 {hex}（{name}）"), Instant::now()));
                             }
                             Err(err) => self.color_error = Some(format!("设置颜色失败：{err}")),
@@ -2513,6 +3049,13 @@ impl LumenApp {
                     self.apply_color_input(snap);
                 }
             });
+            if self.color_wheel_open {
+                ui.add_space(4.0);
+                let changed = color_wheel_panel(ui, pal, pal.row_hover, &mut self.color_wheel, &mut self.color_input, !busy);
+                if changed {
+                    self.color_error = None;
+                }
+            }
             if let Some(err) = self.color_error.clone() {
                 ui.add_space(4.0);
                 let (_, _) = info_bar(ui, pal, BarKind::Error, None, &err, false, |_ui| ());
@@ -2543,6 +3086,14 @@ impl LumenApp {
                             .color(pal.text_secondary),
                     )
                     .wrap(),
+                );
+                let scope = if next.targets_label.trim().is_empty() {
+                    schedule_targets_label(&next.targets)
+                } else {
+                    next.targets_label.clone()
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(format!("适用设备：{scope}")).font(body_font(12.3)).color(pal.text_tertiary)).wrap(),
                 );
             } else {
                 ui.add_space(2.0);
@@ -2624,6 +3175,12 @@ impl LumenApp {
                     p.galley(egui::pos2(r.left() + 6.0, r.center().y - galley.size().y * 0.5), galley, fg);
                 }
                 let resp = if resp.hovered() { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+                let scope = if s.targets_label.trim().is_empty() {
+                    schedule_targets_label(&s.targets)
+                } else {
+                    s.targets_label.clone()
+                };
+                let resp = resp.on_hover_text(format!("{} · {} · {} · 适用：{}", s.name, s.days_label, s.action_label, scope));
                 if resp.clicked() {
                     self.page = Page::Schedule;
                 }
@@ -2663,6 +3220,8 @@ impl LumenApp {
     // ------------------------------ 定时 ------------------------------
 
     fn ui_schedule(&mut self, ui: &mut Ui, pal: &Palette, snap: &Snapshot) {
+        // 编辑中的规则若被删除/列表索引变化，先按规则名对齐（找不到则退出编辑态并重置表单）
+        self.reconcile_schedule_edit();
         let avail = ui.available_width();
         let gap = 20.0;
         let form_w = (avail * 0.4).clamp(300.0, 344.0);
@@ -2675,7 +3234,7 @@ impl LumenApp {
             });
             ui.allocate_ui_with_layout(vec2(form_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(form_w);
-                self.ui_schedule_form(ui, pal);
+                self.ui_schedule_form(ui, pal, snap);
             });
         });
     }
@@ -2695,7 +3254,7 @@ impl LumenApp {
                 ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("在右侧填写名称、时间与星期，即可让 Lumen 按你的作息自动点亮或熄灭灯光。没有启用的规则时灯光保持默认点亮。")
+                        RichText::new("在右侧填写名称、时间、星期与适用设备，即可让 Lumen 按你的作息自动点亮或熄灭灯光。没有启用的规则时灯光保持默认点亮。")
                             .font(body_font(12.5))
                             .color(pal.text_secondary),
                     )
@@ -2717,7 +3276,20 @@ impl LumenApp {
 
     fn ui_schedule_row(&mut self, ui: &mut Ui, pal: &Palette, s: &ScheduleSnap) {
         let busy = self.busy.load(Ordering::SeqCst);
-        let bg = if s.is_next { pal.accent_soft } else { Color32::TRANSPARENT };
+        let editing_this = self.editing_schedule.as_ref().map(|(idx, _)| *idx == s.index).unwrap_or(false);
+        let bg = if s.is_next || editing_this { pal.accent_soft } else { Color32::TRANSPARENT };
+        let tag = if editing_this {
+            Some("编辑中")
+        } else if s.is_next {
+            Some("下一条")
+        } else {
+            None
+        };
+        let scope_label = if s.targets_label.trim().is_empty() {
+            schedule_targets_label(&s.targets)
+        } else {
+            s.targets_label.clone()
+        };
         egui::Frame::new()
             .fill(bg)
             .corner_radius(CornerRadius::same(8))
@@ -2725,11 +3297,12 @@ impl LumenApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                // 第一行：时间 + 名称/动作徽章 + 状态标签（下一条 / 编辑中）
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::Label::new(RichText::new(s.at.as_str()).font(bold_font(19.0)).color(if s.enabled { pal.text } else { pal.text_tertiary })),
                     );
-                    let tag_w = if s.is_next { 56.0 } else { 0.0 };
+                    let tag_w = if tag.is_some() { 56.0 } else { 0.0 };
                     let name_w = (ui.available_width() - tag_w - 8.0).max(60.0);
                     ui.allocate_ui_with_layout(vec2(name_w, 0.0), Layout::top_down(Align::Min), |ui| {
                         ui.set_width(name_w);
@@ -2743,15 +3316,17 @@ impl LumenApp {
                             badge(ui, pal, "熄灭", pal.warning, pal.warning_bg);
                         }
                     });
-                    if s.is_next {
+                    if let Some(tag) = tag {
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            badge(ui, pal, "下一条", pal.on_accent, pal.accent);
+                            badge(ui, pal, tag, pal.on_accent, pal.accent);
                         });
                     }
                 });
+                // 第二行：星期 + 启用开关 / 编辑 / 删除
                 ui.horizontal(|ui| {
                     let days_label = if s.enabled { s.days_label.clone() } else { format!("{} · 已停用", s.days_label) };
-                    let controls_w = 104.0;
+                    // 右侧控件：编辑(34) + 删除(34) + 开关(40) + 间距 ≈ 120
+                    let controls_w = 126.0;
                     let days_w = (ui.available_width() - controls_w).max(60.0);
                     ui.allocate_ui_with_layout(vec2(days_w, 26.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.set_width(days_w);
@@ -2759,17 +3334,28 @@ impl LumenApp {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        // 删除（最右）
                         if icon_button(ui, pal, Icon::Trash, !busy, "删除这条规则").clicked() {
                             let index = s.index;
                             let name = s.name.clone();
+                            let was_editing = self.editing_schedule.as_ref().map(|(idx, _)| *idx == index).unwrap_or(false);
                             match self.core_try(move |core| core.remove_schedule_at(index, Local::now())) {
                                 Ok(removed) => {
+                                    if was_editing {
+                                        // 删除正在编辑的规则：退出编辑态并重置表单
+                                        self.reset_schedule_form();
+                                    }
                                     self.global_error = None;
                                     self.notice = Some((format!("已删除定时「{}」", removed.name), Instant::now()));
                                 }
                                 Err(err) => self.global_error = Some(format!("删除定时「{name}」失败：{err}")),
                             }
                         }
+                        // 编辑
+                        if icon_button(ui, pal, Icon::Edit, !busy, "编辑规则").clicked() {
+                            self.start_edit_schedule(s);
+                        }
+                        // 启用开关
                         if toggle_switch(ui, pal, s.enabled, !busy).clicked() {
                             let index = s.index;
                             let enabled = !s.enabled;
@@ -2790,19 +3376,42 @@ impl LumenApp {
                         }
                     });
                 });
+                // 第三行：适用范围（targets_label；按名称去重/未知设备保留后的准确摘要）
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(egui::Label::new(RichText::new("适用").font(body_font(11.5)).color(pal.text_tertiary)));
+                    let scope_w = (ui.available_width() - 2.0).max(60.0);
+                    let full_scope = if s.targets.is_empty() { "全部受接管设备".to_string() } else { s.targets.join("、") };
+                    ui.allocate_ui_with_layout(vec2(scope_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(scope_w);
+                        let resp = ui.add(egui::Label::new(RichText::new(scope_label.as_str()).font(body_font(12.0)).color(pal.text_secondary)).truncate());
+                        let _ = resp.on_hover_text(format!("适用设备：{full_scope}"));
+                    });
+                });
             });
     }
 
-    fn ui_schedule_form(&mut self, ui: &mut Ui, pal: &Palette) {
+    fn ui_schedule_form(&mut self, ui: &mut Ui, pal: &Palette, snap: &Snapshot) {
         let busy = self.busy.load(Ordering::SeqCst);
+        let editing = self.editing_schedule.clone();
         let mut submit = false;
+        let mut cancel_edit = false;
         card(ui, pal, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
-            ui.add(egui::Label::new(RichText::new("添加规则").font(bold_font(15.5)).color(pal.text)));
-            ui.add(
-                egui::Label::new(RichText::new("按星期与时间自动点亮或熄灭灯光，到点自动生效。").font(body_font(12.0)).color(pal.text_secondary))
-                    .wrap(),
-            );
+            let title = if editing.is_some() { "编辑规则" } else { "添加规则" };
+            ui.add(egui::Label::new(RichText::new(title).font(bold_font(15.5)).color(pal.text)));
+            let subtitle = if editing.is_some() {
+                "修改后点击「保存修改」立即生效；编辑规则不会重置当前的手动接管状态。"
+            } else {
+                "按星期与时间自动点亮或熄灭灯光，到点自动生效。"
+            };
+            ui.add(egui::Label::new(RichText::new(subtitle).font(body_font(12.0)).color(pal.text_secondary)).wrap());
+            if editing.is_some() {
+                ui.add(
+                    egui::Label::new(RichText::new(format!("正在编辑「{}」", self.schedule_name)).font(body_font(11.5)).color(pal.accent))
+                        .truncate(),
+                );
+            }
             ui.add_space(4.0);
 
             field_label(ui, pal, "名称");
@@ -2881,12 +3490,104 @@ impl LumenApp {
                 }
             });
 
+            // ---------------- 适用设备 ----------------
+            ui.add_space(4.0);
+            field_label(ui, pal, "适用设备");
+            ui.add(
+                egui::Label::new(
+                    RichText::new("“全部设备”作用于所有受接管灯光（含以后新接管的）；也可只指定几台；警示色条目为当前未发现的指定设备，点击可移除。")
+                        .font(body_font(11.3))
+                        .color(pal.text_tertiary),
+                )
+                .wrap(),
+            );
+            ui.add_space(1.0);
+            // 按名称去重（重复名称的设备只保留一个 name），保留设备在快照中的顺序
+            let mut rows: Vec<(String, String, bool)> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
+            for dev in &snap.devices {
+                if seen.iter().any(|n| n.eq_ignore_ascii_case(&dev.name)) {
+                    continue;
+                }
+                seen.push(dev.name.clone());
+                let selected = !self.schedule_targets.is_empty()
+                    && self.schedule_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev.name));
+                let label = if dev.selected {
+                    format!("{} · {}", dev.name, dev.kind)
+                } else {
+                    format!("{} · {}（未接管）", dev.name, dev.kind)
+                };
+                rows.push((dev.name.clone(), label, selected));
+            }
+            egui::Frame::new()
+                .fill(pal.control)
+                .stroke(Stroke::new(1.0, pal.control_border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if target_option(ui, pal, "全部设备 · 所有受接管灯光", self.schedule_targets.is_empty(), !busy, false).clicked() {
+                        self.schedule_targets.clear();
+                        self.schedule_error = None;
+                    }
+                    if rows.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("当前未发现任何设备；可保持“全部设备”，或保留下方已指定的设备名。")
+                                    .font(body_font(11.3))
+                                    .color(pal.text_tertiary),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("lumen_schedule_targets_scroll")
+                            .max_height(150.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for (name, label, selected) in &rows {
+                                    if target_option(ui, pal, label, *selected, !busy, false).clicked() {
+                                        self.toggle_schedule_target(name);
+                                    }
+                                }
+                            });
+                    }
+                    // 不在当前设备列表中的额外 target（未发现的设备 / CLI 写入的通配符）：原样保留并显示为警示条目，点击移除
+                    let extras: Vec<String> = self
+                        .schedule_targets
+                        .iter()
+                        .filter(|t| !seen.iter().any(|n| n.eq_ignore_ascii_case(t)))
+                        .cloned()
+                        .collect();
+                    for extra in extras {
+                        let label = format!("指定：{extra}");
+                        if target_option(ui, pal, &label, true, !busy, true).clicked() {
+                            self.schedule_targets.retain(|t| !t.eq_ignore_ascii_case(&extra));
+                            self.schedule_error = None;
+                        }
+                    }
+                });
+            let scope_summary = if self.schedule_targets.is_empty() {
+                "当前选择：全部设备".to_string()
+            } else {
+                format!(
+                    "当前选择：{} 台（{}）",
+                    self.schedule_targets.len(),
+                    schedule_targets_label(&self.schedule_targets)
+                )
+            };
+            ui.add(egui::Label::new(RichText::new(scope_summary).font(body_font(11.3)).color(pal.text_tertiary)).wrap());
+
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if toggle_switch(ui, pal, self.schedule_enabled, !busy).clicked() {
                     self.schedule_enabled = !self.schedule_enabled;
                 }
-                ui.add(egui::Label::new(RichText::new("添加后立即启用").font(body_font(13.0)).color(pal.text)));
+                let enabled_label = if editing.is_some() { "启用这条规则" } else { "添加后立即启用" };
+                ui.add(egui::Label::new(RichText::new(enabled_label).font(body_font(13.0)).color(pal.text)));
             });
 
             if let Some(err) = self.schedule_error.clone() {
@@ -2896,14 +3597,23 @@ impl LumenApp {
 
             ui.add_space(6.0);
             let full_w = ui.available_width();
-            if button_ex(ui, pal, BtnKind::Primary, "添加规则", Some(Icon::Plus), !busy, Some(full_w)).clicked() {
+            let (primary_label, primary_icon) = if editing.is_some() { ("保存修改", Icon::Check) } else { ("添加规则", Icon::Plus) };
+            if button_ex(ui, pal, BtnKind::Primary, primary_label, Some(primary_icon), !busy, Some(full_w)).clicked() {
                 submit = true;
+            }
+            if editing.is_some() {
+                ui.add_space(4.0);
+                if button_ex(ui, pal, BtnKind::Standard, "取消编辑", None, !busy, Some(full_w)).clicked() {
+                    cancel_edit = true;
+                }
             }
             if name_enter || time_enter {
                 submit = true;
             }
         });
-        if submit {
+        if cancel_edit {
+            self.cancel_schedule_edit();
+        } else if submit {
             self.submit_schedule();
         }
     }
@@ -3135,17 +3845,22 @@ impl LumenApp {
 
                 let right_min = 148.0;
                 let info_w = (ui.available_width() - right_min - 10.0).max(120.0);
+                // 已接管设备附带当前应亮/应灭（来自 devices[].desired_on / auto_on，未接管设备没有这两个字段）
+                let mut sub = format!("{} · {} · {} 颗 LED", dev.vendor, dev.kind, dev.leds);
+                if dev.selected {
+                    if let Some(desired) = dev.desired_on {
+                        sub.push_str(if desired { " · 应亮" } else { " · 应灭" });
+                        if dev.auto_on.is_some() && dev.auto_on != dev.desired_on {
+                            sub.push_str("（手动接管）");
+                        }
+                    }
+                }
                 ui.allocate_ui_with_layout(vec2(info_w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(info_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(egui::Label::new(RichText::new(dev.name.as_str()).font(bold_font(14.8)).color(pal.text)).truncate());
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{} · {} · {} 颗 LED", dev.vendor, dev.kind, dev.leds))
-                                .font(body_font(12.0))
-                                .color(pal.text_secondary),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(sub.as_str()).font(body_font(12.0)).color(pal.text_secondary)).truncate(),
                     );
                 });
 
@@ -3263,13 +3978,21 @@ impl LumenApp {
 
             // ---- 自定义方案编辑器（本地草稿，点「应用方案」才写入 Core） ----
             if selected_mode == DeviceSchemeMode::Custom {
-                self.ui_device_custom_editor(ui, pal, dev, scheme_now, enabled);
+                self.ui_device_custom_editor(ui, pal, dev, scheme_now, enabled, &global_color);
             }
         });
     }
 
     /// 自定义方案编辑器：颜色预设 + #RRGGBB 输入/预览 + 亮度滑块 + 应用方案（本地草稿，不随轮询刷新被覆盖）。
-    fn ui_device_custom_editor(&mut self, ui: &mut Ui, pal: &Palette, dev: &DeviceSnap, scheme_now: DeviceSchemeMode, enabled: bool) {
+    fn ui_device_custom_editor(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        dev: &DeviceSnap,
+        scheme_now: DeviceSchemeMode,
+        enabled: bool,
+        global_color: &str,
+    ) {
         let mut apply_clicked = false;
         let mut cancel_clicked = false;
         {
@@ -3347,6 +4070,16 @@ impl LumenApp {
                                 ui.painter().text(chip.center(), Align2::CENTER_CENTER, "?", body_font(12.0), pal.text_tertiary);
                             }
                         }
+                        // 调色盘开关：展开色轮可视取色（只改本地草稿，点「应用方案」才写 Core）
+                        let wheel_label = if draft.wheel_open { "收起调色盘" } else { "调色盘" };
+                        if button(ui, pal, BtnKind::Standard, wheel_label, Some(Icon::Palette), enabled).clicked() {
+                            if !draft.wheel_open {
+                                // 打开时从当前草稿色值初始化（非法则回退到全局颜色）
+                                let seed = normalize_hex(&draft.color_input).unwrap_or_else(|| global_color.to_string());
+                                draft.wheel = WheelState::from_hex_seed(&seed);
+                            }
+                            draft.wheel_open = !draft.wheel_open;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if button(ui, pal, BtnKind::Primary, "应用方案", None, enabled).clicked() {
@@ -3359,6 +4092,15 @@ impl LumenApp {
                             }
                         });
                     });
+
+                    // 调色盘面板（展开时才绘制；拖动只改草稿并置 dirty，不写 Core）
+                    if draft.wheel_open {
+                        let changed = color_wheel_panel(ui, pal, pal.card, &mut draft.wheel, &mut draft.color_input, enabled);
+                        if changed {
+                            draft.dirty = true;
+                            draft.error = None;
+                        }
+                    }
 
                     // 亮度（本地草稿，拖动不写配置；点「应用方案」才提交）
                     ui.horizontal(|ui| {

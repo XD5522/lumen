@@ -90,7 +90,7 @@ mod tests {
         let selected: Vec<&str> = devices.iter().filter(|d| d.selected).map(|d| d.name.as_str()).collect();
         assert_eq!(selected, vec!["演示主板 · Aura Addressable", "演示机箱风扇 ×3"]);
         assert!(!devices[2].selected, "演示内存条默认不接管");
-        let frame = LightFrame { on: false, color: Rgb::default(), brightness: 80 };
+        let frame = LightFrame { on: false, color: Rgb::default(), brightness: 80, device_power: Vec::new() };
         let report = backend.apply(&frame).unwrap();
         assert_eq!(report.leds_updated, 24 + 48);
         assert_eq!(backend.last_frame(), Some(frame));
@@ -117,7 +117,7 @@ mod tests {
         assert_eq!(ram.scheme, "custom");
         assert_eq!(ram.scheme_color.as_deref(), Some("#FF8800"));
         assert_eq!(ram.scheme_brightness, Some(42));
-        let report = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 80 }).unwrap();
+        let report = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 80, device_power: Vec::new() }).unwrap();
         assert_eq!(report.leds_updated, 24 + 48 + 10);
     }
 
@@ -160,7 +160,7 @@ mod tests {
             include_kinds: vec![],
             ..Default::default()
         });
-        let err = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 80 }).unwrap_err();
+        let err = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 80, device_power: Vec::new() }).unwrap_err();
         assert!(err.to_string().contains("没有设备被接管"));
     }
 }

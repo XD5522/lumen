@@ -6,11 +6,11 @@
 //! - 仅新增/重命名不会改变「最近一次定时点」身份的规则时，手动接管不会被意外清除。
 
 use crate::backend::openrgb_service::OpenRgbSupervisor;
-use crate::backend::{ApplyReport, BackendError, DeviceInfo, LightFrame, LightingBackend, create_backend};
+use crate::backend::{ApplyReport, BackendError, DeviceInfo, DevicePower, LightFrame, LightingBackend, create_backend};
 use crate::config::{BackendConfig, BackendKind, Config, DeviceSchemeMode, DeviceSetting, Paths, Rgb, fnv1a64, write_atomic};
 use crate::schedule::{
     Action, Day, Schedule, ScheduleOutcome, ScheduledMoment, build_schedule, days_label, default_true,
-    evaluate_local, format_duration_cn,
+    device_auto_on, evaluate_local, format_duration_cn,
 };
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,9 @@ pub struct ScheduleDraft {
     pub days: Vec<Day>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 生效设备（空 = 全部受接管设备；设备名或通配符；界面按设备名多选）。
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 
 /// 当前已应用效果的身份快照。熄灭时忽略颜色与亮度，避免熄灯状态下改颜色触发无意义的硬件写入。
@@ -80,18 +83,20 @@ struct Spec {
     on: bool,
     color: Rgb,
     brightness: u8,
+    device_power: Vec<DevicePower>,
 }
 
 impl PartialEq for Spec {
     fn eq(&self, other: &Self) -> bool {
         self.on == other.on
+            && self.device_power == other.device_power
             && (!self.on || (self.color == other.color && self.brightness == other.brightness))
     }
 }
 
 impl Spec {
     fn from_frame(frame: &LightFrame) -> Self {
-        Self { on: frame.on, color: frame.color, brightness: frame.brightness }
+        Self { on: frame.on, color: frame.color, brightness: frame.brightness, device_power: frame.device_power.clone() }
     }
 }
 
@@ -231,13 +236,50 @@ impl Core {
 
     // ---------- 手动控制 ----------
 
+    /// 按当前规则与手动接管状态计算完整灯光帧：每条规则只作用于它的 targets（空=全部）；
+    /// 对每台已接管设备取“最近一次适用于它的规则”，手动接管则全局覆盖全部设备。
+    /// `ignore_override=true` 返回纯自动模式下的目标（用于判断手动指令是否与自动目标一致）。
+    fn build_frame(&self, now: DateTime<Local>, ignore_override: bool) -> LightFrame {
+        let color = self.config.lighting.rgb();
+        let brightness = self.config.lighting.brightness;
+        let manual = if ignore_override { None } else { self.persisted.override_state };
+        if let Some(on) = manual {
+            return LightFrame { on, color, brightness, device_power: Vec::new() };
+        }
+        let selected: Vec<&DeviceInfo> = self.devices.iter().filter(|d| d.selected).collect();
+        if selected.is_empty() {
+            // 首次连接后端前设备列表为空：先用全局最近规则决定默认，设备发现后下一轮再按设备重算。
+            let auto = evaluate_local(&self.config.schedules, now).auto_on();
+            return LightFrame { on: auto, color, brightness, device_power: Vec::new() };
+        }
+        let states: Vec<(String, bool)> = selected
+            .iter()
+            .map(|d| (d.name.clone(), device_auto_on(&self.config.schedules, &d.vendor, &d.name, now)))
+            .collect();
+        let any_on = states.iter().any(|(_, on)| *on);
+        if any_on {
+            let mut device_power: Vec<DevicePower> = Vec::new();
+            for (name, on) in states {
+                if !on && !device_power.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+                    device_power.push(DevicePower { name, on: false });
+                }
+            }
+            LightFrame { on: true, color, brightness, device_power }
+        } else {
+            LightFrame { on: false, color, brightness, device_power: Vec::new() }
+        }
+    }
+
     /// 手动点亮/熄灭。若目标与当前自动目标一致，则退出（或保持）自动模式；否则进入手动接管。
     pub fn set_power_at(&mut self, on: bool, now: DateTime<Local>) {
         let outcome = evaluate_local(&self.config.schedules, now);
-        let auto_on = outcome.auto_on();
         self.persisted.last_event_key = outcome.latest.as_ref().map(|m| m.key.clone());
         self.persisted.last_tick_at = Some(tick_text(now));
-        self.persisted.override_state = if on == auto_on { None } else { Some(on) };
+        // 自动计划可能是“部分设备亮、部分定时熄灭”。只有手动指令与自动计划完全一致时才保持自动；
+        // 否则进入手动接管，把全部受接管设备统一设为手动目标。
+        let auto_frame = self.build_frame(now, true);
+        let matches_auto = if on { auto_frame.on && auto_frame.device_power.is_empty() } else { !auto_frame.on };
+        self.persisted.override_state = if matches_auto { None } else { Some(on) };
         self.desired_on = on;
         let mode = if self.persisted.override_state.is_some() {
             "手动接管，直到下一个定时点"
@@ -369,7 +411,7 @@ impl Core {
 
     /// 新增一条定时规则。
     pub fn add_schedule_at(&mut self, draft: ScheduleDraft, now: DateTime<Local>) -> Result<Schedule, String> {
-        let schedule = build_schedule(&draft.name, draft.action, &draft.at, &draft.days, draft.enabled)?;
+        let schedule = build_schedule(&draft.name, draft.action, &draft.at, &draft.days, draft.enabled, &draft.targets)?;
         let mut cfg = self.config.clone();
         if cfg.schedules.iter().any(|s| s.name.to_lowercase() == schedule.name.to_lowercase()) {
             return Err(format!("已存在同名定时规则「{}」，请换一个名称", schedule.name));
@@ -379,11 +421,44 @@ impl Core {
         self.save_state(now);
         self.commit_config(cfg, now, "新增定时", false)?;
         self.log(format!(
-            "已添加定时「{}」：{} {} → {}",
+            "已添加定时「{}」：{} {} → {} · 适用：{}",
             schedule.name,
             days_label(&schedule.days),
             schedule.at,
-            schedule.action.label_cn()
+            schedule.action.label_cn(),
+            targets_label(&schedule.targets)
+        ));
+        Ok(schedule)
+    }
+
+    /// 编辑一条已有定时规则（按列表下标）。保留手动接管状态；规则改动不会伪装成“到点触发”。
+    pub fn update_schedule_at(&mut self, index: usize, draft: ScheduleDraft, now: DateTime<Local>) -> Result<Schedule, String> {
+        let schedule = build_schedule(&draft.name, draft.action, &draft.at, &draft.days, draft.enabled, &draft.targets)?;
+        let mut cfg = self.config.clone();
+        if index >= cfg.schedules.len() {
+            return Err("定时规则不存在（列表可能已变化，请刷新）".to_string());
+        }
+        if cfg
+            .schedules
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != index && s.name.to_lowercase() == schedule.name.to_lowercase())
+        {
+            return Err(format!("已存在同名定时规则「{}」，请换一个名称", schedule.name));
+        }
+        let old_name = cfg.schedules[index].name.clone();
+        cfg.schedules[index] = schedule.clone();
+        self.persisted.last_tick_at = Some(tick_text(now));
+        self.save_state(now);
+        self.commit_config(cfg, now, "编辑定时", false)?;
+        self.log(format!(
+            "已更新定时「{}」→「{}」：{} {} → {} · 适用：{}",
+            old_name,
+            schedule.name,
+            days_label(&schedule.days),
+            schedule.at,
+            schedule.action.label_cn(),
+            targets_label(&schedule.targets)
         ));
         Ok(schedule)
     }
@@ -449,13 +524,11 @@ impl Core {
     /// 生成给 CLI、桌面界面与本地 API 使用的完整 JSON 状态。
     pub fn status_json(&self, now: DateTime<Local>) -> Value {
         let outcome = evaluate_local(&self.config.schedules, now);
-        let auto_on = outcome.auto_on();
-        let desired_on = self.persisted.override_state.unwrap_or(auto_on);
-        let target = Spec {
-            on: desired_on,
-            color: self.config.lighting.rgb(),
-            brightness: self.config.lighting.brightness,
-        };
+        let auto_frame = self.build_frame(now, true);
+        let target_frame = self.build_frame(now, false);
+        let auto_on = auto_frame.on;
+        let desired_on = target_frame.on;
+        let target = Spec::from_frame(&target_frame);
         let in_sync = self.backend_ok && self.applied_spec.as_ref() == Some(&target);
         let override_value = self.persisted.override_state.map(|on| if on { "on" } else { "off" });
         let mode = if override_value.is_some() { "manual" } else { "auto" };
@@ -483,6 +556,8 @@ impl Core {
                     "days": s.days,
                     "days_label": days_label(&s.days),
                     "enabled": s.enabled,
+                    "targets": s.targets,
+                    "targets_label": targets_label(&s.targets),
                     "is_next": next_index == Some(index),
                 })
             })
@@ -491,6 +566,22 @@ impl Core {
         let logs: Vec<Value> = self.logs.iter().rev().take(80).map(|l| json!({"time": l.time, "message": l.message})).collect();
         let selected_count = self.devices.iter().filter(|d| d.selected).count();
         let led_count: usize = self.devices.iter().filter(|d| d.selected).map(|d| d.leds).sum();
+        let devices_json: Vec<Value> = self
+            .devices
+            .iter()
+            .map(|d| {
+                let mut v = json!(d);
+                if d.selected {
+                    let auto_dev = device_auto_on(&self.config.schedules, &d.vendor, &d.name, now);
+                    let desired_dev = self.persisted.override_state.unwrap_or(auto_dev);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("auto_on".into(), json!(auto_dev));
+                        obj.insert("desired_on".into(), json!(desired_dev));
+                    }
+                }
+                v
+            })
+            .collect();
 
         json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -524,7 +615,7 @@ impl Core {
                 "managed": self.config.backend.manage_server,
                 "managed_pid": self.supervisor.child_pid(),
             },
-            "devices": self.devices,
+            "devices": devices_json,
             "logs": logs,
             "paths": {
                 "config": self.paths.config.display().to_string(),
@@ -540,6 +631,8 @@ impl Core {
             "name": m.name,
             "action": m.action.as_str(),
             "action_label": m.action.label_cn(),
+            "targets": m.targets,
+            "targets_label": targets_label(&m.targets),
             "at": m.at.format("%Y-%m-%d %H:%M").to_string(),
             "date": m.at.format("%Y-%m-%d").to_string(),
             "time": m.at.format("%H:%M").to_string(),
@@ -590,7 +683,6 @@ impl Core {
     fn reconcile_at(&mut self, now: DateTime<Local>, force: bool, initial: bool) -> bool {
         let outcome = evaluate_local(&self.config.schedules, now);
         let event_key = outcome.latest.as_ref().map(|m| m.key.clone());
-        let auto_on = outcome.auto_on();
         let now_naive = now.naive_local();
         let previous_tick = self.persisted.last_tick_at.as_deref().and_then(parse_tick);
         // 只有落在 (上次判定时刻, 本次判定时刻] 内的定时点才是真正「到点」；
@@ -603,11 +695,18 @@ impl Core {
         let mut force = force;
         let mut state_changed = false;
         if triggered {
-            self.persisted.last_event_key = event_key;
+            self.persisted.last_event_key = event_key.clone();
             self.persisted.override_state = None;
             force = true;
             state_changed = true;
-            self.log_event_transition(&outcome, now, auto_on, was_override, false, true);
+        }
+        // 纯自动计划（忽略手动接管）与当前有效计划都按设备计算；全局 on = 至少一台受接管设备点亮。
+        let auto_frame = self.build_frame(now, true);
+        let auto_any = auto_frame.on;
+        let frame = self.build_frame(now, false);
+        let desired_any = frame.on;
+        if triggered {
+            self.log_event_transition(&outcome, now, auto_any, was_override, false, true);
         } else if old_key != event_key {
             self.persisted.last_event_key = event_key;
             state_changed = true;
@@ -619,13 +718,19 @@ impl Core {
                 };
                 self.log(msg);
             } else {
-                self.log_event_transition(&outcome, now, auto_on, false, initial, false);
+                self.log_event_transition(&outcome, now, auto_any, false, initial, false);
             }
         } else if initial {
             if was_override {
                 self.log("启动同步：保持手动接管状态，直到下一个定时点");
             } else {
-                self.log_event_transition(&outcome, now, auto_on, false, true, false);
+                self.log_event_transition(&outcome, now, auto_any, false, true, false);
+            }
+        }
+        if !was_override || triggered {
+            let off_names: Vec<&str> = frame.device_power.iter().filter(|p| !p.on).map(|p| p.name.as_str()).collect();
+            if !off_names.is_empty() {
+                self.log(format!("按设备定时目标：{} 保持熄灭", off_names.join("、")));
             }
         }
         self.persisted.last_tick_at = Some(tick_text(now));
@@ -633,13 +738,8 @@ impl Core {
             self.save_state(now);
         }
 
-        let desired_on = self.persisted.override_state.unwrap_or(auto_on);
-        self.desired_on = desired_on;
-        let target = Spec {
-            on: desired_on,
-            color: self.config.lighting.rgb(),
-            brightness: self.config.lighting.brightness,
-        };
+        self.desired_on = desired_any;
+        let target = Spec::from_frame(&frame);
         let spec_changed = self.applied_spec.as_ref() != Some(&target);
         let retry_due = !self.backend_ok
             && self.last_apply_attempt.map_or(true, |t| t.elapsed() >= RETRY_INTERVAL);
@@ -678,10 +778,11 @@ impl Core {
         if initial {
             match &outcome.latest {
                 Some(m) => self.log(format!(
-                    "自动模式：当前时段应{action_label}（最近定时「{}」{} {}）",
+                    "自动模式：当前时段应{action_label}（最近定时「{}」{} {}，适用：{}）",
                     m.name,
                     m.at.format("%m-%d"),
-                    m.at.format("%H:%M")
+                    m.at.format("%H:%M"),
+                    targets_label(&m.targets)
                 )),
                 None => self.log("自动模式：当前没有启用的定时规则，默认点亮"),
             }
@@ -694,18 +795,20 @@ impl Core {
             let delta = (now.naive_local() - m.at).num_seconds();
             if (0..=15).contains(&delta) {
                 self.log(format!(
-                    "定时任务「{}」触发：{}（{}）",
+                    "定时任务「{}」触发：{}（{}，适用：{}）",
                     m.name,
                     m.action.label_cn(),
-                    m.at.format("%H:%M")
+                    m.at.format("%H:%M"),
+                    targets_label(&m.targets)
                 ));
             } else {
                 self.log(format!(
-                    "自动模式：按最近定时点「{}」执行{}（{} {}）{}",
+                    "自动模式：按最近定时点「{}」执行{}（{} {}，适用：{}）{}",
                     m.name,
                     m.action.label_cn(),
                     m.at.format("%m-%d"),
                     m.at.format("%H:%M"),
+                    targets_label(&m.targets),
                     if delta > 15 { "，已补齐错过的定时点" } else { "" }
                 ));
             }
@@ -717,10 +820,11 @@ impl Core {
         // 规则变化但并未到点，且当前不是手动接管：说明自动目标随规则更新。
         match &outcome.latest {
             Some(m) => self.log(format!(
-                "定时规则已变化：自动模式当前应{action_label}（最近定时「{}」{} {}）",
+                "定时规则已变化：自动模式当前应{action_label}（最近定时「{}」{} {}，适用：{}）",
                 m.name,
                 m.at.format("%m-%d"),
-                m.at.format("%H:%M")
+                m.at.format("%H:%M"),
+                targets_label(&m.targets)
             )),
             None => self.log("当前没有启用的定时规则，自动模式默认点亮"),
         }
@@ -728,11 +832,7 @@ impl Core {
 
     /// 把期望状态写入后端。失败时保留上一次成功的状态并等待自动重试。
     fn apply_target(&mut self, now: DateTime<Local>, log_success: bool, context: &str) {
-        let frame = LightFrame {
-            on: self.desired_on,
-            color: self.config.lighting.rgb(),
-            brightness: self.config.lighting.brightness,
-        };
+        let frame = self.build_frame(now, false);
         let was_ok = self.backend_ok;
         let had_error = self.backend_error.is_some();
         let previous_spec = self.applied_spec.clone();
@@ -745,13 +845,20 @@ impl Core {
                 self.backend_ok = true;
                 self.backend_error = None;
                 self.devices = report.devices;
+                // 首次应用或设备选择刚变化时，设备清单在本次 apply 后才更新；按最新设备重算目标，
+                // 若不等于本次已写入的帧，则清空 applied_spec，让下一次 tick 立即按设备规则补齐。
+                let refreshed_frame = self.build_frame(now, false);
+                if Spec::from_frame(&refreshed_frame) != Spec::from_frame(&frame) {
+                    self.applied_spec = None;
+                }
                 self.last_success = Some(Instant::now());
                 let _ = self.supervisor.maintain(true);
                 self.save_state(now);
                 let recovered = !was_ok || had_error;
                 let changed = previous_spec.as_ref() != Some(&Spec::from_frame(&frame));
                 if log_success || recovered || changed {
-                    let state = if frame.on { "点亮" } else { "熄灭" };
+                    let partial = frame.on && frame.device_power.iter().any(|p| !p.on);
+                    let state = if !frame.on { "熄灭" } else if partial { "点亮（部分设备按定时熄灭）" } else { "点亮" };
                     let detail = if frame.on {
                         format!("{}%，{}，{} 颗 LED", frame.brightness, frame.color.hex(), report.leds_updated)
                     } else {
@@ -913,6 +1020,17 @@ impl Core {
 }
 
 /// 读取持久化状态。文件不存在时返回默认值；文件损坏时备份后回退默认值。
+/// 规则适用设备的日志摘要。
+fn targets_label(targets: &[String]) -> String {
+    if targets.is_empty() {
+        "全部设备".to_string()
+    } else if targets.len() <= 2 {
+        targets.join("、")
+    } else {
+        format!("{} 等 {} 台设备", targets[0], targets.len())
+    }
+}
+
 /// 后端配置是否改动了连接或托管进程相关字段（这些变化需要重启后端/OpenRGB；纯设备筛选与独立方案不需要）。
 fn backend_connection_changed(a: &BackendConfig, b: &BackendConfig) -> bool {
     a.kind != b.kind
@@ -989,8 +1107,8 @@ mod tests {
         };
         let mut cfg = Config::initial(true);
         cfg.schedules = vec![
-            Schedule { name: "夜间熄灯".into(), action: Action::Off, at: "23:30".into(), days: Day::ALL.to_vec(), enabled: true },
-            Schedule { name: "清晨亮灯".into(), action: Action::On, at: "07:00".into(), days: Day::ALL.to_vec(), enabled: true },
+            Schedule { name: "夜间熄灯".into(), action: Action::Off, at: "23:30".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
+            Schedule { name: "清晨亮灯".into(), action: Action::On, at: "07:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
         ];
         cfg.save(&config_path).unwrap();
         let mut core = Core::new(paths, cfg).unwrap();
@@ -1085,7 +1203,7 @@ mod tests {
         // 新增一条每天 12:00 熄灭的规则：最近一次定时点仍是昨天 23:30 的熄灭，因此手动接管保留。
         let added = core
             .add_schedule_at(
-                ScheduleDraft { name: "午休熄灯".into(), action: Action::Off, at: "12:00".into(), days: Day::ALL.to_vec(), enabled: true },
+                ScheduleDraft { name: "午休熄灯".into(), action: Action::Off, at: "12:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
                 at("2026-12-26 02:05"),
             )
             .unwrap();
@@ -1111,17 +1229,17 @@ mod tests {
         let (_dir, mut core) = setup();
         let before = core.config.clone();
         let dup = core.add_schedule_at(
-            ScheduleDraft { name: "夜间熄灯".into(), action: Action::On, at: "08:00".into(), days: Day::ALL.to_vec(), enabled: true },
+            ScheduleDraft { name: "夜间熄灯".into(), action: Action::On, at: "08:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
             at("2026-12-25 22:00"),
         );
         assert!(dup.unwrap_err().contains("同名"));
         let bad = core.add_schedule_at(
-            ScheduleDraft { name: "坏时间".into(), action: Action::Off, at: "25:99".into(), days: Day::ALL.to_vec(), enabled: true },
+            ScheduleDraft { name: "坏时间".into(), action: Action::Off, at: "25:99".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
             at("2026-12-25 22:00"),
         );
         assert!(bad.is_err());
         let empty = core.add_schedule_at(
-            ScheduleDraft { name: "没有星期".into(), action: Action::Off, at: "08:00".into(), days: vec![], enabled: true },
+            ScheduleDraft { name: "没有星期".into(), action: Action::Off, at: "08:00".into(), days: vec![], enabled: true, targets: Vec::new() },
             at("2026-12-25 22:00"),
         );
         assert!(empty.is_err());
@@ -1167,7 +1285,7 @@ mod tests {
         // 22:05 新增一条每天 12:00 点亮的规则：它成为「最近定时点」（今天 12:00 已过），
         // 但这是规则编辑，不是时间流逝触发的定时点，因此不能清掉手动接管、不能把灯点亮。
         core.add_schedule_at(
-            ScheduleDraft { name: "午间亮灯".into(), action: Action::On, at: "12:00".into(), days: Day::ALL.to_vec(), enabled: true },
+            ScheduleDraft { name: "午间亮灯".into(), action: Action::On, at: "12:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() },
             at("2026-12-25 22:05"),
         )
         .unwrap();
@@ -1208,7 +1326,7 @@ mod tests {
         assert_eq!(core.applied_spec.as_ref().unwrap(), &old_spec, "off spec ignores color/brightness");
         core.reconcile_at(at("2026-12-26 07:00"), false, false);
         assert!(core.persisted.lights_on);
-        let frame = core.backend.apply(&LightFrame { on: true, color: core.config.lighting.rgb(), brightness: 30 }).unwrap();
+        let frame = core.backend.apply(&LightFrame { on: true, color: core.config.lighting.rgb(), brightness: 30, device_power: Vec::new() }).unwrap();
         assert_eq!(frame.leds_updated, 24 + 48);
         assert_eq!(core.applied_spec.as_ref().unwrap().brightness, 30);
         assert_eq!(core.applied_spec.as_ref().unwrap().color.hex(), "#00FF00");
@@ -1219,7 +1337,7 @@ mod tests {
         let (_dir, mut core) = setup();
         // 将磁盘配置改成只保留一条 08:00 熄灭的规则。
         let mut cfg = Config::load(&core.paths.config).unwrap();
-        cfg.schedules = vec![Schedule { name: "早八熄灯".into(), action: Action::Off, at: "08:00".into(), days: Day::ALL.to_vec(), enabled: true }];
+        cfg.schedules = vec![Schedule { name: "早八熄灯".into(), action: Action::Off, at: "08:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() }];
         cfg.save(&core.paths.config).unwrap();
         core.tick();
         // 新内容第一次出现只登记候选哈希，连续第二次读到相同内容才采纳。
@@ -1248,7 +1366,7 @@ mod tests {
 
         // 修复后应自动恢复热重载。
         let mut fixed = Config::initial(true);
-        fixed.schedules = vec![Schedule { name: "修复后的规则".into(), action: Action::On, at: "09:00".into(), days: Day::ALL.to_vec(), enabled: true }];
+        fixed.schedules = vec![Schedule { name: "修复后的规则".into(), action: Action::On, at: "09:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: Vec::new() }];
         fixed.save(&core.paths.config).unwrap();
         core.tick();
         core.tick();
@@ -1328,5 +1446,109 @@ mod tests {
         let fan = arr.iter().find(|d| d["kind"] == "机箱风扇").unwrap();
         assert_eq!(fan["selected"], false);
         assert!(status["in_sync"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn targeted_schedules_edit_rules_and_manual_override_behave_consistently() {
+        let (_dir, mut core) = setup();
+        // 22:10 添加只针对机箱风扇的 22:30 熄灯规则。
+        let draft = ScheduleDraft {
+            name: "关风扇".into(),
+            action: Action::Off,
+            at: "22:30".into(),
+            days: Day::ALL.to_vec(),
+            enabled: true,
+            targets: vec!["演示机箱风扇 ×3".into()],
+        };
+        let added = core.add_schedule_at(draft, at("2026-12-25 22:10")).unwrap();
+        assert_eq!(added.targets, vec!["演示机箱风扇 ×3".to_string()]);
+        // 未到点前其他设备不受影响。
+        let s = core.status_json(at("2026-12-25 22:20"));
+        assert_eq!(s["on"], true);
+        assert!(s["in_sync"].as_bool().unwrap());
+        // 到 22:30（真实到点窗口内）：定向规则触发，风扇熄灭，主板仍亮。
+        core.reconcile_at(at("2026-12-25 22:30"), false, false);
+        let s = core.status_json(at("2026-12-25 22:31"));
+        assert_eq!(s["mode"], "auto");
+        assert_eq!(s["on"], true, "主板仍点亮，所以汇总 on 为 true");
+        assert_eq!(s["desired_on"], true);
+        assert!(s["in_sync"].as_bool().unwrap(), "混合开关计划应已成功写入");
+        let arr = s["devices"].as_array().unwrap();
+        let fan = arr.iter().find(|d| d["kind"] == "机箱风扇").unwrap();
+        assert_eq!(fan["auto_on"], false);
+        assert_eq!(fan["desired_on"], false);
+        let mb = arr.iter().find(|d| d["kind"] == "主板").unwrap();
+        assert_eq!(mb["auto_on"], true);
+        assert_eq!(mb["desired_on"], true);
+        let logs: Vec<String> = s["logs"].as_array().unwrap().iter().filter_map(|l| l["message"].as_str()).map(|m| m.to_string()).collect();
+        assert!(logs.iter().any(|l| l.contains("定时任务「关风扇」触发：熄灭")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.contains("按设备定时目标：演示机箱风扇 ×3 保持熄灭")), "{logs:?}");
+        // 编辑已有规则：改名为关主板，并改 targets 为主板；未到点不算触发，自动目标随之改变。
+        let edited = ScheduleDraft {
+            name: "关主板".into(),
+            action: Action::Off,
+            at: "22:30".into(),
+            days: Day::ALL.to_vec(),
+            enabled: true,
+            targets: vec!["演示主板 · Aura Addressable".into()],
+        };
+        let updated = core.update_schedule_at(2, edited, at("2026-12-25 22:32")).unwrap();
+        assert_eq!(updated.name, "关主板");
+        let s = core.status_json(at("2026-12-25 22:32"));
+        assert_eq!(s["mode"], "auto");
+        assert_eq!(s["on"], true, "风扇恢复自动点亮");
+        assert!(s["in_sync"].as_bool().unwrap());
+        let arr = s["devices"].as_array().unwrap();
+        assert_eq!(arr.iter().find(|d| d["kind"] == "机箱风扇").unwrap()["desired_on"], true);
+        assert_eq!(arr.iter().find(|d| d["kind"] == "主板").unwrap()["desired_on"], false);
+        let saved = Config::load(&core.paths.config).unwrap();
+        assert_eq!(saved.schedules[2].name, "关主板");
+        assert_eq!(saved.schedules[2].targets, vec!["演示主板 · Aura Addressable".to_string()]);
+        let sched_json = s["schedules"].as_array().unwrap();
+        assert_eq!(sched_json[2]["targets"][0], "演示主板 · Aura Addressable");
+        // 手动关灯覆盖所有设备并进入手动接管。
+        core.set_power_at(false, at("2026-12-25 22:33"));
+        let s = core.status_json(at("2026-12-25 22:33"));
+        assert_eq!(s["mode"], "manual");
+        assert_eq!(s["override"], "off");
+        assert_eq!(s["on"], false);
+        assert_eq!(s["devices"].as_array().unwrap().iter().filter(|d| d["selected"] == true).count(), 2);
+        assert!(s["devices"].as_array().unwrap().iter().filter(|d| d["selected"] == true).all(|d| d["desired_on"] == false));
+        assert!(s["in_sync"].as_bool().unwrap());
+        // 手动接管期间再编辑规则：不清除手动接管，也不按新规则立即改灯。
+        let edit_while_manual = ScheduleDraft {
+            name: "定时关风扇".into(),
+            action: Action::Off,
+            at: "22:30".into(),
+            days: Day::ALL.to_vec(),
+            enabled: true,
+            targets: vec!["演示机箱风扇 ×3".into()],
+        };
+        core.update_schedule_at(2, edit_while_manual, at("2026-12-25 22:34")).unwrap();
+        let s = core.status_json(at("2026-12-25 22:34"));
+        assert_eq!(s["mode"], "manual");
+        assert_eq!(s["override"], "off");
+        assert!(s["in_sync"].as_bool().unwrap());
+        // 恢复自动：主板亮、风扇按定向规则保持熄灭。
+        core.clear_override_at(at("2026-12-25 22:35"));
+        let s = core.status_json(at("2026-12-25 22:35"));
+        assert_eq!(s["mode"], "auto");
+        assert_eq!(s["on"], true);
+        assert!(s["in_sync"].as_bool().unwrap());
+        let arr = s["devices"].as_array().unwrap();
+        assert_eq!(arr.iter().find(|d| d["kind"] == "机箱风扇").unwrap()["desired_on"], false);
+        assert_eq!(arr.iter().find(|d| d["kind"] == "主板").unwrap()["desired_on"], true);
+        // 重名校验：编辑成其他规则已有的名字会被拒绝，且原规则不变。
+        let dup = ScheduleDraft {
+            name: "夜间熄灯".into(),
+            action: Action::Off,
+            at: "22:30".into(),
+            days: Day::ALL.to_vec(),
+            enabled: true,
+            targets: vec![],
+        };
+        assert!(core.update_schedule_at(2, dup, at("2026-12-25 22:36")).unwrap_err().contains("同名"));
+        assert_eq!(core.config.schedules[2].name, "定时关风扇");
+        assert!(core.update_schedule_at(99, ScheduleDraft { name: "x".into(), action: Action::On, at: "08:00".into(), days: Day::ALL.to_vec(), enabled: true, targets: vec![] }, at("2026-12-25 22:36")).is_err());
     }
 }

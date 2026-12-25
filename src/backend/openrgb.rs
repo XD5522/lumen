@@ -516,7 +516,8 @@ impl LightingBackend for OpenRgbBackend {
             }
             let kind = device_kind_cn(controller.device_type);
             let effective = self.cfg.effective_device(&controller.vendor, &controller.name, &kind);
-            let color = device_led_color(frame, &effective);
+            let device_on = frame.device_on(&controller.name);
+            let color = device_led_color(frame, &effective, device_on);
             let mode_index = controller.controllable_mode().ok_or_else(|| {
                 BackendError::Other(format!(
                     "设备「{}」没有 Direct 或逐灯（Per-LED）模式，无法软件控光。请在 Lumen 配置的 backend.exclude 中排除它，或在 OpenRGB 中检查设备模式。",
@@ -782,7 +783,7 @@ mod tests {
         ];
         let server = FakeServer::start(vec![controller_blob("Fake Aura Fan", "TestVendor", 4, &modes)]);
         let backend = test_backend(server.port);
-        let frame = LightFrame { on: true, color: Rgb { r: 255, g: 128, b: 64 }, brightness: 50 };
+        let frame = LightFrame { on: true, color: Rgb { r: 255, g: 128, b: 64 }, brightness: 50, device_power: Vec::new() };
         let report = backend.apply(&frame).unwrap();
         assert_eq!(report.leds_updated, 4);
         assert_eq!(report.devices[0].selected, true);
@@ -811,7 +812,7 @@ mod tests {
         let modes = vec![test_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, 0, 0)];
         let server = FakeServer::start(vec![controller_blob("Fake Strip", "TestVendor", 2, &modes)]);
         let backend = test_backend(server.port);
-        let report = backend.apply(&LightFrame { on: false, color: Rgb::default(), brightness: 90 }).unwrap();
+        let report = backend.apply(&LightFrame { on: false, color: Rgb::default(), brightness: 90, device_power: Vec::new() }).unwrap();
         assert_eq!(report.leds_updated, 2);
         let log = wait_for_packet(&server, PACKET_UPDATE_LEDS);
         let led_updates: Vec<_> = log.iter().filter(|(_, id, _)| *id == PACKET_UPDATE_LEDS).collect();
@@ -826,7 +827,7 @@ mod tests {
         ];
         let server = FakeServer::start(vec![controller_blob("Fake GPU", "TestVendor", 1, &modes)]);
         let backend = test_backend(server.port);
-        backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 100 }).unwrap();
+        backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 100, device_power: Vec::new() }).unwrap();
         let log = wait_for_packet(&server, PACKET_UPDATE_MODE);
         let mode_update = log.iter().find(|(_, id, _)| *id == PACKET_UPDATE_MODE).unwrap();
         let selected = u32::from_le_bytes([mode_update.2[4], mode_update.2[5], mode_update.2[6], mode_update.2[7]]);
@@ -838,7 +839,7 @@ mod tests {
         let modes = vec![test_mode("Rainbow", 0, 0, 0)];
         let server = FakeServer::start(vec![controller_blob("Only Rainbow", "TestVendor", 3, &modes)]);
         let backend = test_backend(server.port);
-        let err = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 70 }).unwrap_err();
+        let err = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 70, device_power: Vec::new() }).unwrap_err();
         assert!(err.to_string().contains("Only Rainbow"));
         assert!(err.to_string().contains("Direct"));
         // 出错时不应写入任何模式或 LED。
@@ -861,7 +862,7 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert!(devices[0].selected);
         assert!(!devices[1].selected);
-        let report = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 100 }).unwrap();
+        let report = backend.apply(&LightFrame { on: true, color: Rgb::default(), brightness: 100, device_power: Vec::new() }).unwrap();
         assert_eq!(report.leds_updated, 4);
         let log = wait_for_packet(&server, PACKET_UPDATE_LEDS);
         let updated_devices: Vec<_> = log.iter().filter(|(_, id, _)| *id == PACKET_UPDATE_LEDS).map(|(d, _, _)| *d).collect();

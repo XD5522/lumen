@@ -120,6 +120,9 @@ enum ScheduleActions {
         /// all / weekdays / weekend，或逗号分隔的 mon,tue,wed,thu,fri,sat,sun
         #[arg(long, default_value = "all")]
         days: String,
+        /// 适用设备（设备名或通配符，逗号分隔）；省略表示全部受接管设备
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
     },
     /// 按名称删除定时规则
     Remove { name: String },
@@ -911,13 +914,13 @@ fn cmd_schedule(paths: &Paths, action: ScheduleActions) -> Result<()> {
             }
             Ok(())
         }
-        ScheduleActions::Add { name, action, at, days } => {
+        ScheduleActions::Add { name, action, at, days, targets } => {
             let action: Action = action.into();
             let parsed_days = schedule::parse_days(&days).map_err(|e| anyhow!(e))?;
-            let normalized = build_schedule(&name, action, &at, &parsed_days, true).map_err(|e| anyhow!(e))?;
+            let normalized = build_schedule(&name, action, &at, &parsed_days, true, &targets).map_err(|e| anyhow!(e))?;
             if online {
                 let client = ApiClient::new(port);
-                let body = json!({"name": normalized.name, "action": normalized.action.as_str(), "at": normalized.at, "days": normalized.days, "enabled": true});
+                let body = json!({"name": normalized.name, "action": normalized.action.as_str(), "at": normalized.at, "days": normalized.days, "enabled": true, "targets": normalized.targets});
                 let status = client.post("/api/schedules", body).map_err(|e| anyhow!(e.to_string()))?;
                 println!(
                     "已添加定时「{}」：{} {} → {}",

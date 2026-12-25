@@ -29,16 +29,35 @@ pub struct DeviceInfo {
 /// 要写入硬件的一帧灯光状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LightFrame {
+    /// 对未在 `device_power` 中列出的设备：true=点亮，false=全部熄灭。
     pub on: bool,
     pub color: Rgb,
     /// 1-100。
     pub brightness: u8,
+    /// 按设备单独指定的开关（来自定向定时规则）。未列出的设备沿用 `on`。
+    pub device_power: Vec<DevicePower>,
+}
+
+/// 单台设备的开关目标。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevicePower {
+    pub name: String,
+    pub on: bool,
 }
 
 impl LightFrame {
     /// 计算最终写入每颗 LED 的 RGB：熄灭时全黑；点亮时按亮度缩放。
     pub fn led_color(&self) -> [u8; 3] {
         if self.on { self.color.scale(self.brightness) } else { [0, 0, 0] }
+    }
+
+    /// 某台设备当前是否应点亮（设备名忽略大小写）。
+    pub fn device_on(&self, device_name: &str) -> bool {
+        self.device_power
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(device_name))
+            .map(|p| p.on)
+            .unwrap_or(self.on)
     }
 }
 
@@ -93,8 +112,8 @@ pub fn apply_device_settings(devices: &mut [DeviceInfo], cfg: &BackendConfig) {
 }
 
 /// 计算单台设备最终写入的 LED 颜色：全局关灯/设备保持熄灭时全黑；自定义方案使用自己的颜色亮度；否则跟随全局。
-pub fn device_led_color(frame: &LightFrame, eff: &EffectiveDevice) -> [u8; 3] {
-    if !frame.on || eff.scheme == DeviceSchemeMode::Off {
+pub fn device_led_color(frame: &LightFrame, eff: &EffectiveDevice, device_on: bool) -> [u8; 3] {
+    if !device_on || eff.scheme == DeviceSchemeMode::Off {
         return [0, 0, 0];
     }
     match eff.scheme {
@@ -137,7 +156,7 @@ mod tests {
 
     #[test]
     fn frame_color_is_scaled_or_black() {
-        let frame = LightFrame { on: true, color: Rgb { r: 255, g: 100, b: 50 }, brightness: 50 };
+        let frame = LightFrame { on: true, color: Rgb { r: 255, g: 100, b: 50 }, brightness: 50, device_power: Vec::new() };
         assert_eq!(frame.led_color(), [128, 50, 25]);
         let frame = LightFrame { on: false, ..frame };
         assert_eq!(frame.led_color(), [0, 0, 0]);

@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, NaiveTime, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
+use crate::config::wildcard_match;
 
 /// 星期几（序列化为小写英文缩写，例如 "mon"）。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,6 +133,9 @@ pub struct Schedule {
     pub days: Vec<Day>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 生效设备（设备名或「厂商 名称」，支持 * / ? 通配符）。空数组表示全部受接管设备。
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 
 /// 默认规则：每天 23:30 熄灭，次日 07:00 点亮。
@@ -143,6 +147,7 @@ pub fn default_schedules() -> Vec<Schedule> {
             at: "23:30".to_string(),
             days: Day::ALL.to_vec(),
             enabled: true,
+            targets: Vec::new(),
         },
         Schedule {
             name: "清晨亮灯".to_string(),
@@ -150,6 +155,7 @@ pub fn default_schedules() -> Vec<Schedule> {
             at: "07:00".to_string(),
             days: Day::ALL.to_vec(),
             enabled: true,
+            targets: Vec::new(),
         },
     ]
 }
@@ -185,6 +191,7 @@ pub fn build_schedule(
     at: &str,
     days: &[Day],
     enabled: bool,
+    targets: &[String],
 ) -> Result<Schedule, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -209,7 +216,28 @@ pub fn build_schedule(
     }
     // 统一按周一..周日排序，避免仅顺序不同导致配置抖动。
     normalized_days.sort();
-    Ok(Schedule { name: name.to_string(), action, at, days: normalized_days, enabled })
+    if targets.len() > 64 {
+        return Err("一条定时规则最多指定 64 台设备".to_string());
+    }
+    let mut normalized_targets: Vec<String> = Vec::new();
+    for target in targets {
+        let t = target.trim();
+        if t.is_empty() {
+            return Err("适用设备名称不能为空".to_string());
+        }
+        if t.chars().count() > 160 {
+            return Err(format!("适用设备名称过长：{t}"));
+        }
+        if t.chars().any(|c| c.is_control()) {
+            return Err("适用设备名称不能包含控制字符".to_string());
+        }
+        if normalized_targets.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            return Err(format!("适用设备列表中存在重复项：{t}"));
+        }
+        normalized_targets.push(t.to_string());
+    }
+    normalized_targets.sort_by_key(|s| s.to_lowercase());
+    Ok(Schedule { name: name.to_string(), action, at, days: normalized_days, enabled, targets: normalized_targets })
 }
 
 /// 解析 CLI 的 --days 参数：all / weekdays / weekend，或 mon,tue,...
@@ -267,6 +295,8 @@ pub struct ScheduledMoment {
     pub at: NaiveDateTime,
     pub name: String,
     pub action: Action,
+    /// 触发时生效的设备列表（空 = 全部）。
+    pub targets: Vec<String>,
 }
 
 /// 当前时刻的定时求值结果。
@@ -292,7 +322,7 @@ fn moment(index: usize, schedule: &Schedule, at: NaiveDateTime) -> ScheduledMome
         at.format("%Y-%m-%dT%H:%M"),
         schedule.action.as_str()
     );
-    ScheduledMoment { index, key, at, name: schedule.name.clone(), action: schedule.action }
+    ScheduledMoment { index, key, at, name: schedule.name.clone(), action: schedule.action, targets: schedule.targets.clone() }
 }
 
 fn latest_rank(m: &ScheduledMoment) -> (NaiveDateTime, bool, usize) {
@@ -304,12 +334,40 @@ fn latest_rank(m: &ScheduledMoment) -> (NaiveDateTime, bool, usize) {
 ///
 /// 搜索窗口为前后 8 天，足以覆盖任意按星期循环的规则。
 pub fn evaluate(schedules: &[Schedule], now: NaiveDateTime) -> ScheduleOutcome {
+    evaluate_filtered(schedules, now, |_| true)
+}
+
+/// 规则是否适用于指定设备。空 targets = 全部设备；否则对设备名或「厂商 名称」做通配符匹配。
+pub fn schedule_applies_to(schedule: &Schedule, vendor: &str, device_name: &str) -> bool {
+    if schedule.targets.is_empty() {
+        return true;
+    }
+    let full = format!("{vendor} {device_name}");
+    schedule
+        .targets
+        .iter()
+        .any(|target| wildcard_match(target, device_name) || wildcard_match(target, &full))
+}
+
+/// 只考虑适用于该设备的规则，求该设备当前应点亮还是熄灭（没有适用规则时默认点亮）。
+pub fn evaluate_for_device(schedules: &[Schedule], vendor: &str, device_name: &str, now: NaiveDateTime) -> ScheduleOutcome {
+    evaluate_filtered(schedules, now, |s| schedule_applies_to(s, vendor, device_name))
+}
+
+pub fn device_auto_on(schedules: &[Schedule], vendor: &str, device_name: &str, now: DateTime<Local>) -> bool {
+    evaluate_for_device(schedules, vendor, device_name, now.naive_local()).auto_on()
+}
+
+fn evaluate_filtered<F: Fn(&Schedule) -> bool>(schedules: &[Schedule], now: NaiveDateTime, applies: F) -> ScheduleOutcome {
     let today = now.date();
     let mut latest: Option<ScheduledMoment> = None;
     let mut next: Option<ScheduledMoment> = None;
 
     for (index, schedule) in schedules.iter().enumerate() {
         if !schedule.enabled {
+            continue;
+        }
+        if !applies(schedule) {
             continue;
         }
         let Some(time) = parse_hhmm(&schedule.at) else {
@@ -411,7 +469,7 @@ mod tests {
     use super::*;
 
     fn sched(name: &str, action: Action, at: &str, days: &[Day]) -> Schedule {
-        Schedule { name: name.into(), action, at: at.into(), days: days.to_vec(), enabled: true }
+        Schedule { name: name.into(), action, at: at.into(), days: days.to_vec(), enabled: true, targets: Vec::new() }
     }
 
     fn default_pair() -> Vec<Schedule> {
@@ -532,14 +590,14 @@ mod tests {
 
     #[test]
     fn build_schedule_normalizes_and_validates() {
-        let s = build_schedule("  晚安  ", Action::Off, "7:00", &[Day::Sun, Day::Mon, Day::Sun], true);
+        let s = build_schedule("  晚安  ", Action::Off, "7:00", &[Day::Sun, Day::Mon, Day::Sun], true, &[]);
         assert!(s.is_err(), "duplicate days are rejected");
-        let s = build_schedule("  晚安  ", Action::Off, "7:00", &[Day::Sun, Day::Mon], true).unwrap();
+        let s = build_schedule("  晚安  ", Action::Off, "7:00", &[Day::Sun, Day::Mon], true, &[]).unwrap();
         assert_eq!(s.name, "晚安");
         assert_eq!(s.at, "07:00");
         assert_eq!(s.days, vec![Day::Mon, Day::Sun]);
-        assert!(build_schedule("", Action::Off, "07:00", &Day::ALL, true).is_err());
-        assert!(build_schedule("x", Action::Off, "07:00", &[], true).is_err());
+        assert!(build_schedule("", Action::Off, "07:00", &Day::ALL, true, &[]).is_err());
+        assert!(build_schedule("x", Action::Off, "07:00", &[], true, &[]).is_err());
     }
 
     #[test]
@@ -549,5 +607,32 @@ mod tests {
         assert_eq!(format_duration_cn(3600), "1 小时");
         assert_eq!(format_duration_cn(3660), "1 小时 1 分钟");
         assert_eq!(format_duration_cn(-5), "不到 1 分钟");
+    }
+
+    #[test]
+    fn schedule_targets_restrict_rule_to_matching_devices() {
+        let global_off = sched("夜间熄灯", Action::Off, "23:30", &Day::ALL);
+        let mut fan_on = sched("风扇单独亮", Action::On, "23:40", &Day::ALL);
+        fan_on.targets = vec!["DemoFan*".into()];
+        let rules = vec![global_off, fan_on];
+        let now = parse_naive("2026-12-25 23:45").unwrap();
+        // 全局熄灯适用于所有设备；定向 On 只覆盖匹配的设备。
+        assert!(evaluate_for_device(&rules, "Demo", "DemoFan 3", now).auto_on());
+        assert!(!evaluate_for_device(&rules, "Demo", "LED Strip", now).auto_on());
+        // 23:35 时定向 On 尚未到点，仍跟随全局熄灯。
+        let earlier = parse_naive("2026-12-25 23:35").unwrap();
+        assert!(!evaluate_for_device(&rules, "Demo", "DemoFan 3", earlier).auto_on());
+        // 「厂商 名称」也可被通配符匹配；未命中任何规则的设备默认点亮。
+        assert!(schedule_applies_to(&rules[1], "DemoFan", "3"));
+        assert!(evaluate_for_device(&rules[1..], "Other", "NoRuleDevice", now).auto_on());
+    }
+
+    #[test]
+    fn build_schedule_validates_and_normalizes_targets() {
+        let ok = build_schedule("测试", Action::Off, "07:00", &Day::ALL, true, &[" Fan B ".into(), "Fan A".into()]).unwrap();
+        assert_eq!(ok.targets, vec!["Fan A".to_string(), "Fan B".to_string()]);
+        assert!(build_schedule("测试", Action::Off, "07:00", &Day::ALL, true, &["Fan A".into(), "fan a".into()]).is_err());
+        assert!(build_schedule("测试", Action::Off, "07:00", &Day::ALL, true, &["   ".into()]).is_err());
+        assert!(build_schedule("测试", Action::Off, "07:00", &Day::ALL, true, &vec!["x".into(); 65]).is_err());
     }
 }
