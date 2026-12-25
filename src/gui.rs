@@ -720,7 +720,8 @@ mod win32 {
             set_ex_style(hwnd, new);
         }
         unsafe {
-            ShowWindow(hwnd, 6); // SW_MINIMIZE
+            ShowWindow(hwnd, 6); // SW_MINIMIZE：先让 wgpu 收到最小化、停止渲染
+            ShowWindow(hwnd, 0); // SW_HIDE：隐藏“最小化工具窗口”在桌面左下角留下的细小标题栏残影；已最小化后隐藏不会再空转
         }
     }
 
