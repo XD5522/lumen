@@ -3,7 +3,7 @@
 //! 设计要点：
 //! - 完全原生窗口，不启动浏览器、不使用 WebView/HTML；直接读写与 300ms 调度线程共享的 Arc<Mutex<Core>>。
 //! - 所有对 Core 的访问都在锁内完成并立即释放；界面只持有克隆出来的只读 Snapshot。
-//! - 关闭窗口 = 隐藏到托盘；只有托盘「退出」或 GuiSignals::quit_requested() 才真正退出。
+//! - 关闭窗口 = 最小化到任务栏并继续后台运行（保留任务栏按钮，托盘图标也保留）；只有托盘「退出」或 GuiSignals::quit_requested() 才真正退出。
 //! - 托盘菜单/图标事件与 GuiSignals 由后台线程轮询处理；即使窗口隐藏后不再重绘，托盘操作仍然生效。
 //! - 后端切换/刷新等可能耗时数秒的操作放到后台线程，期间界面保持响应（不阻塞等 Core 锁）。
 
@@ -733,6 +733,11 @@ mod win32 {
         }
     }
 
+    /// 窗口当前是否处于最小化（任务栏/托盘）状态。
+    pub fn is_iconic(hwnd: isize) -> bool {
+        unsafe { IsIconic(hwnd) != 0 }
+    }
+
     /// 从托盘线程恢复/显示窗口并尝试置前：先恢复任务栏/Alt-Tab 可见样式，再还原并显示。
     pub fn show_and_focus(hwnd: isize) {
         let ex = ex_style(hwnd);
@@ -764,6 +769,7 @@ mod win32 {
     }
     pub fn enter_tray(_hwnd: isize) {}
     pub fn trim_working_set() {}
+    pub fn is_iconic(_hwnd: isize) -> bool { false }
     pub fn show_and_focus(_hwnd: isize) {}
     pub fn request_close(_hwnd: isize) {}
 }
@@ -793,18 +799,17 @@ fn create_tray() -> Result<TrayIcon, String> {
 
 fn worker_show(ctx: &egui::Context, hwnd_cache: &Mutex<Option<isize>>, visible: &AtomicBool) {
     visible.store(true, Ordering::SeqCst);
-    // 1) 让 eframe/winit 侧的「窗口可见」状态在下一帧同步为 true（winit 的 set_visible 带有缓存标志，
-    //    如果只做原生 ShowWindow，winit 仍以为窗口隐藏，下次关闭时 Visible(false) 会被当作无变化而忽略）。
-    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(ViewportCommand::Focus);
-    // 2) 窗口隐藏时 eframe 不再重绘，ViewportCommand 要等下一帧才生效；先用 Win32 立即显示并置前。
-    let mut guard = hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
-    let hwnd = guard.or_else(|| win32::find_window(APP_TITLE));
-    if let Some(h) = hwnd {
-        *guard = Some(h);
+    // 先从缓存取窗口句柄（首帧由 UI 线程写入）。不能在窗口最小化时从工作线程调用 find_window：
+    // 它会对本进程窗口调用 GetWindowTextW，UI 线程最小化期间可能不应答而让工作线程卡住。
+    let cached = *hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+    // 1) 先用 Win32 立即还原/显示并置前：任务栏/Timer 最小化后由原生消息唤醒 UI 线程。
+    #[cfg(target_os = "windows")]
+    if let Some(h) = cached {
         win32::show_and_focus(h);
     }
-    drop(guard);
+    // 2) 通知 eframe 同步可见/焦点状态并重绘。最小化期间不轮到工作线程做阻塞式窗口枚举。
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
     ctx.request_repaint();
 }
 
@@ -836,8 +841,9 @@ fn spawn_tray_worker(
     dirty: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     hide_request: Arc<AtomicBool>,
+    trim_request: Arc<AtomicBool>,
+    hwnd_cache: Arc<Mutex<Option<isize>>>,
 ) -> Option<JoinHandle<()>> {
-    let hwnd_cache = Arc::new(Mutex::new(None::<isize>));
     let spawned = std::thread::Builder::new().name("lumen-tray-worker".into()).spawn(move || {
         let started = Instant::now();
         let mut startup_trimmed = false;
@@ -862,6 +868,11 @@ fn spawn_tray_worker(
             }
             drop(guard);
             // 等窗口最小化/样式切换的消息处理完后回收工作集，保持托盘常驻时低物理内存。
+            std::thread::sleep(Duration::from_millis(120));
+            win32::trim_working_set();
+        }
+        // 关闭按钮改为最小化到任务栏后，仍在最小化后回收工作集（托盘/任务栏恢复时 wgpu 按需重新调入）。
+        if trim_request.swap(false, Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(120));
             win32::trim_working_set();
         }
@@ -913,7 +924,19 @@ fn spawn_tray_worker(
             // 隐藏窗口收不到 WM_PAINT，eframe 不会运行 update 来响应关闭请求；
             // 因此退出时若窗口处于隐藏状态，先让它短暂可见（并通知 eframe 同步可见标志），再投递 WM_CLOSE，
             // 这样 CloseRequested 会触发一次 update，看到退出标志后真正结束事件循环。
-            if !visible.load(Ordering::SeqCst) {
+            // 窗口最小化到任务栏时同理：先短暂恢复，再投递 WM_CLOSE，确保能正常退出。
+            let minimized = {
+                let mut guard = hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let hwnd = guard.or_else(|| win32::find_window(APP_TITLE));
+                match hwnd {
+                    Some(h) => {
+                        *guard = Some(h);
+                        win32::is_iconic(h)
+                    }
+                    None => false,
+                }
+            };
+            if !visible.load(Ordering::SeqCst) || minimized {
                 worker_show(&ctx, &hwnd_cache, &visible);
             }
             worker_close(&ctx, &hwnd_cache);
@@ -2095,6 +2118,10 @@ struct LumenApp {
     visible_flag: Arc<AtomicBool>,
     /// 请求托盘工作线程把窗口收进托盘（不能在 UI 线程直接操作原生窗口）。
     hide_request: Arc<AtomicBool>,
+    /// 请求托盘工作线程在窗口最小化到任务栏后回收工作集，保持低物理内存占用。
+    trim_request: Arc<AtomicBool>,
+    /// 首帧在 UI 线程获取并缓存的原生窗口句柄；托盘工作线程恢复/退出时直接复用，避免跨线程枚举窗口。
+    hwnd_cache: Arc<Mutex<Option<isize>>>,
     egui_ctx: egui::Context,
     task_tx: Sender<Result<String, String>>,
     task_rx: Receiver<Result<String, String>>,
@@ -2169,6 +2196,8 @@ impl LumenApp {
         // 只有「以最小化启动且托盘可用」时窗口初始才是隐藏的；托盘不可用必须显示窗口。
         let visible_flag = Arc::new(AtomicBool::new(!minimized || tray.is_none()));
         let hide_request = Arc::new(AtomicBool::new(false));
+        let trim_request = Arc::new(AtomicBool::new(false));
+        let hwnd_cache = Arc::new(Mutex::new(None::<isize>));
         let busy = Arc::new(AtomicBool::new(false));
         let (task_tx, task_rx) = mpsc::channel::<Result<String, String>>();
         let worker = spawn_tray_worker(
@@ -2180,6 +2209,8 @@ impl LumenApp {
             dirty.clone(),
             visible_flag.clone(),
             hide_request.clone(),
+            trim_request.clone(),
+            hwnd_cache.clone(),
         );
 
         let color_input = if snapshot.color.is_empty() { "#005FB8".to_string() } else { snapshot.color.clone() };
@@ -2197,6 +2228,8 @@ impl LumenApp {
             dirty,
             visible_flag,
             hide_request,
+            trim_request,
+            hwnd_cache,
             egui_ctx: cc.egui_ctx.clone(),
             task_tx,
             task_rx,
@@ -2260,13 +2293,13 @@ impl LumenApp {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                // 关闭按钮 = 收进系统托盘，不退出进程。原生“最小化 + 工具窗口”由托盘工作线程执行并保持 CPU 空闲。
+                // 关闭按钮 = 最小化到任务栏并继续后台运行（保留任务栏按钮和托盘图标）；只有托盘「退出」/API shutdown 才真正退出。
+                // 不能用“切工具窗口 + 收进托盘”的方式：重启后从托盘恢复再关闭会出现窗口停住不消失的问题。
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.hide_request.store(true, Ordering::SeqCst);
-                #[cfg(not(target_os = "windows"))]
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                self.visible_flag.store(false, Ordering::SeqCst);
-                self.hidden_to_tray = true;
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                self.visible_flag.store(true, Ordering::SeqCst);
+                self.trim_request.store(true, Ordering::SeqCst);
+                self.hidden_to_tray = false;
                 self.brightness_draft = None;
                 self.confirm_mock = false;
             }
@@ -4430,7 +4463,7 @@ impl LumenApp {
 // ===========================================================================
 
 impl eframe::App for LumenApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // 主题：未手动切换时跟随系统，可在右上角手动切换。
         if !self.theme.user_set {
             if let Some(system) = ctx.system_theme() {
@@ -4440,6 +4473,18 @@ impl eframe::App for LumenApp {
         let pal = Palette::new(self.theme.dark);
         ctx.set_visuals(visuals_for(&pal));
 
+        // 0. 从 eframe 的原始窗口句柄缓存 HWND，供托盘工作线程后续恢复/退出使用。
+        // 不在这里调用 find_window：最小化窗口时跨线程/消息枚举窗口可能阻塞，直接拿句柄最稳定。
+        #[cfg(target_os = "windows")]
+        if self.first_frame {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32_handle) = handle.as_raw() {
+                    let mut cache = self.hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    *cache = Some(win32_handle.hwnd.get() as isize);
+                }
+            }
+        }
         // 1. 窗口显示/隐藏、托盘/API 信号、真正退出
         self.handle_window_events(ctx);
         // 2. 后台慢任务完成通知
@@ -4542,7 +4587,9 @@ impl eframe::App for LumenApp {
         if self.page != Page::Devices {
             self.confirm_mock = false;
         }
-        if self.visible_flag.load(Ordering::SeqCst) {
+        // 最小化到任务栏/托盘时暂停定时重绘（CPU 空闲）；从任务栏或托盘恢复时窗口事件会唤醒重绘。
+        let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.visible_flag.load(Ordering::SeqCst) && !minimized_now {
             let busy_now = self.busy.load(Ordering::SeqCst);
             ctx.request_repaint_after(Duration::from_millis(if busy_now { 80 } else { 250 }));
         }
