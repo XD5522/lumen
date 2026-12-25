@@ -22,7 +22,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
-const PERIODIC_RESYNC: Duration = Duration::from_secs(60);
+/// 周期巡检：只读取后端设备列表/连接状态，不重写任何灯光，避免每分钟重复下发 Direct 模式/LED 造成闪烁。
+const PERIODIC_CHECK: Duration = Duration::from_secs(60);
 const LOG_MEMORY_CAPACITY: usize = 300;
 
 /// 持久化状态（state.json）。只保存跨进程需要恢复的最小信息。
@@ -744,24 +745,60 @@ impl Core {
         let retry_due = !self.backend_ok
             && self.last_apply_attempt.map_or(true, |t| t.elapsed() >= RETRY_INTERVAL);
         let periodic_due = self.backend_ok
-            && self.last_success.map_or(true, |t| t.elapsed() >= PERIODIC_RESYNC);
+            && self.last_success.map_or(true, |t| t.elapsed() >= PERIODIC_CHECK);
 
         if force {
             self.apply_target(now, true, if initial { "启动同步" } else { "状态同步" });
             true
-        } else if (spec_changed && self.backend_ok) || retry_due || periodic_due {
-            let periodic = periodic_due && !spec_changed;
-            let (context, verbose) = if retry_due {
-                ("自动重试", false)
-            } else if periodic {
-                ("周期同步", false)
-            } else {
-                ("状态变更", true)
-            };
+        } else if (spec_changed && self.backend_ok) || retry_due {
+            let (context, verbose) = if retry_due { ("自动重试", false) } else { ("状态变更", true) };
             self.apply_target(now, verbose, context);
             true
+        } else if periodic_due {
+            // 只在连接/设备清单层面做健康检查：不写入硬件，因此不会触发 ARGB/内存/显卡闪烁。
+            self.health_check();
+            false
         } else {
             false
+        }
+    }
+
+    /// 轻量巡检：读取 OpenRGB 设备清单，确认连接仍正常；仅在设备接管集合/数量发生变化时才让下一轮重写灯光。
+    fn health_check(&mut self) {
+        let signature = |devices: &[DeviceInfo]| -> Vec<(String, usize, String)> {
+            devices
+                .iter()
+                .filter(|d| d.selected)
+                .map(|d| (d.name.clone(), d.leds, d.scheme.clone()))
+                .collect()
+        };
+        match self.backend.discover() {
+            Ok(devices) => {
+                let changed = signature(&self.devices) != signature(&devices);
+                self.devices = devices;
+                self.last_success = Some(Instant::now());
+                self.backend_ok = true;
+                self.backend_error = None;
+                if changed {
+                    self.applied_spec = None;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let changed = self.backend_error.as_deref() != Some(msg.as_str());
+                self.backend_ok = false;
+                self.backend_error = Some(msg.clone());
+                if changed {
+                    self.log(format!("后端巡检失败：{msg}"));
+                }
+                // 下一轮立即走自动重试/托管拉起流程。
+                self.last_apply_attempt = None;
+                if matches!(e, BackendError::Unavailable { .. }) {
+                    if let Some(launch_msg) = self.supervisor.maintain(false) {
+                        self.log(launch_msg);
+                    }
+                }
+            }
         }
     }
 

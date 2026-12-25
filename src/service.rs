@@ -135,10 +135,23 @@ mod imp {
         }
     }
 
+    /// 以任务 XML 判断是否最高权限运行（schtasks /Query 的本地化文本在中文系统上不可靠）。
+    fn task_runs_highest() -> Option<bool> {
+        let out = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let xml = decode_output(&out.stdout);
+        if xml.trim().is_empty() {
+            return None;
+        }
+        Some(xml.contains("<RunLevel>HighestAvailable</RunLevel>") || xml.contains("<RunLevel>Highest</RunLevel>"))
+    }
+
     pub fn status() -> AutostartStatus {
         if let Some(text) = task_query() {
             let lower = text.to_lowercase();
-            let elevated = lower.contains("highest") || lower.contains("最高");
+            let elevated = task_runs_highest().unwrap_or_else(|| lower.contains("highest") || lower.contains("最高"));
             return AutostartStatus {
                 installed: true,
                 mechanism: "Windows 计划任务（登录时触发）".to_string(),

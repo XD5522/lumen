@@ -1385,6 +1385,7 @@ enum Icon {
     Folder,
     Edit,
     Palette,
+    Settings,
 }
 
 fn draw_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: Color32, bg: Color32, sw: f32) {
@@ -1529,6 +1530,19 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, rect: egui::Rect, color: Color
         Icon::Folder => {
             let pts = vec![p(-0.82, -0.42), p(-0.28, -0.42), p(-0.1, -0.22), p(0.82, -0.22), p(0.82, 0.56), p(-0.82, 0.56), p(-0.82, -0.42)];
             painter.add(egui::Shape::line(pts, Stroke::new(sw, color)));
+        }
+        Icon::Settings => {
+            // 齿轮：中心圆环 + 8 个齿
+            painter.circle_stroke(c, 0.34 * s, Stroke::new(sw, color));
+            painter.circle_filled(c, 0.1 * s, color);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                painter.line_segment(
+                    [egui::pos2(c.x + cs * 0.52 * s, c.y + sn * 0.52 * s), egui::pos2(c.x + cs * 0.88 * s, c.y + sn * 0.88 * s)],
+                    Stroke::new((sw * 1.7).max(2.2), color),
+                );
+            }
         }
         Icon::Edit => {
             // 铅笔：沿东北方向的笔杆 + 笔尖，笔杆尾部有一道笔箍线
@@ -2012,15 +2026,24 @@ fn kv_row(ui: &mut Ui, pal: &Palette, key: &str, value: &str, wrap: bool) {
 // 应用状态与生命周期
 // ===========================================================================
 
+/// 开机自启状态缓存（来自 lumen::service::autostart_status；只在进入设置页/刷新/操作完成后读取）。
+#[derive(Clone, Default)]
+struct AutostartSnap {
+    installed: bool,
+    mechanism: String,
+    detail: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
     Schedule,
     Devices,
     Logs,
+    Settings,
 }
 
-const PAGES: [Page; 4] = [Page::Overview, Page::Schedule, Page::Devices, Page::Logs];
+const PAGES: [Page; 5] = [Page::Overview, Page::Schedule, Page::Devices, Page::Logs, Page::Settings];
 
 impl Page {
     fn title(self) -> &'static str {
@@ -2029,6 +2052,7 @@ impl Page {
             Page::Schedule => "定时",
             Page::Devices => "设备",
             Page::Logs => "日志",
+            Page::Settings => "设置",
         }
     }
     fn subtitle(self) -> &'static str {
@@ -2037,6 +2061,7 @@ impl Page {
             Page::Schedule => "按星期与时间自动点亮或熄灭灯光，到点自动生效",
             Page::Devices => "管理后端连接，逐台接管设备并设置独立灯光方案",
             Page::Logs => "最近的控制、定时与同步记录（最新在上）",
+            Page::Settings => "开机自启、运行环境与版本信息",
         }
     }
     fn nav_label(self) -> &'static str {
@@ -2048,6 +2073,7 @@ impl Page {
             Page::Schedule => Icon::Clock,
             Page::Devices => Icon::Chip,
             Page::Logs => Icon::List,
+            Page::Settings => Icon::Settings,
         }
     }
 }
@@ -2107,6 +2133,11 @@ struct LumenApp {
     device_drafts: HashMap<String, DeviceDraft>,
     /// 当前后台任务对应的设备名（成功完成后丢弃该设备的草稿并按 Core 重建）。
     pending_device: Option<String>,
+    /// 设置页：开机自启状态缓存（首次进入设置页/手动刷新/操作完成后读取，不在每帧查询）。
+    autostart_status: Option<AutostartSnap>,
+    autostart_loaded: bool,
+    /// 是否有正在执行的开机自启安装/卸载任务（完成后重新读取状态，成功失败都刷新）。
+    pending_autostart: bool,
 }
 
 impl LumenApp {
@@ -2199,6 +2230,9 @@ impl LumenApp {
             confirm_mock: false,
             device_drafts: HashMap::new(),
             pending_device: None,
+            autostart_status: None,
+            autostart_loaded: false,
+            pending_autostart: false,
         })
     }
 
@@ -2301,6 +2335,7 @@ impl LumenApp {
             self.busy.store(false, Ordering::SeqCst);
             self.busy_label = None;
             self.pending_device = None;
+            self.pending_autostart = false;
             self.global_error = Some(format!("无法启动后台操作线程：{err}"));
         }
     }
@@ -2312,6 +2347,7 @@ impl LumenApp {
                     self.busy.store(false, Ordering::SeqCst);
                     self.busy_label = None;
                     let pending_device = self.pending_device.take();
+                    let pending_autostart = std::mem::take(&mut self.pending_autostart);
                     match result {
                         Ok(msg) => {
                             self.global_error = None;
@@ -2332,12 +2368,17 @@ impl LumenApp {
                     }
                     self.detected_openrgb = lumen::backend::openrgb_service::resolve_openrgb_executable("");
                     self.refresh_snapshot();
+                    // 开机自启安装/卸载任务结束（无论成功或失败）：重新读取并缓存真实状态
+                    if pending_autostart {
+                        self.refresh_autostart();
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.busy.store(false, Ordering::SeqCst);
                     self.busy_label = None;
                     self.pending_device = None;
+                    self.pending_autostart = false;
                     break;
                 }
             }
@@ -2752,6 +2793,10 @@ impl LumenApp {
                 self.confirm_mock = false;
                 if page == Page::Devices {
                     self.detected_openrgb = lumen::backend::openrgb_service::resolve_openrgb_executable("");
+                }
+                if page == Page::Settings {
+                    // 进入设置页时读取一次开机自启状态（只在点击切换页面时调用，不每帧查询）
+                    self.refresh_autostart();
                 }
             }
         }
@@ -4189,6 +4234,195 @@ impl LumenApp {
                 });
         });
     }
+
+    // ------------------------------ 设置 ------------------------------
+
+    /// 读取并缓存开机自启状态（Windows 下会查询计划任务/注册表，耗时几十 ms；只在进入设置页、手动刷新或操作完成后调用）。
+    fn refresh_autostart(&mut self) {
+        let status = lumen::service::autostart_status();
+        self.autostart_status = Some(AutostartSnap {
+            installed: status.installed,
+            mechanism: status.mechanism,
+            detail: status.detail,
+        });
+        self.autostart_loaded = true;
+    }
+
+    /// 在后台线程安装/卸载开机自启（使用当前正在运行的 exe 与快照里的配置文件路径）。
+    /// 任务结束（成功或失败）后由 poll_task 重新读取并刷新开机自启状态。
+    fn start_autostart_switch(&mut self, enable: bool) {
+        if self.busy.load(Ordering::SeqCst) {
+            self.notice = Some(("正在处理其它操作，请稍候片刻再试。".to_string(), Instant::now()));
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                self.global_error = Some(format!("无法获取当前 Lumen 程序路径，暂不能设置开机自启：{err}"));
+                return;
+            }
+        };
+        let config_text = self.snapshot.paths.config.trim().to_string();
+        if config_text.is_empty() {
+            self.global_error = Some("无法获取当前配置文件路径，暂不能设置开机自启。".to_string());
+            return;
+        }
+        let config = PathBuf::from(config_text);
+        self.pending_autostart = true;
+        let label = if enable { "正在启用开机自启（注册登录启动任务）…" } else { "正在关闭开机自启（移除登录启动任务）…" };
+        self.spawn_task(label, move |_core| {
+            if enable {
+                lumen::service::install_autostart(&exe, &config)
+            } else {
+                lumen::service::uninstall_autostart()
+            }
+        });
+    }
+
+    fn ui_settings(&mut self, ui: &mut Ui, pal: &Palette, snap: &Snapshot) {
+        let busy = self.busy.load(Ordering::SeqCst);
+        // 首次进入设置页时读取一次；之后仅在点击「重新读取状态」或自启操作完成后刷新，不在每帧/快照轮询里查询。
+        if !self.autostart_loaded && !self.pending_autostart {
+            self.refresh_autostart();
+        }
+        ui.spacing_mut().item_spacing.y = 12.0;
+
+        // ---------------- 开机自启 ----------------
+        card(ui, pal, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (irect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                let c = irect.center();
+                ui.painter().circle_filled(c, 17.0, fade(pal.accent, 0.14));
+                draw_icon(
+                    ui.painter(),
+                    Icon::Settings,
+                    egui::Rect::from_center_size(c, vec2(19.0, 19.0)),
+                    pal.accent,
+                    pal.subtle,
+                    1.6,
+                );
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new("开机自启").font(bold_font(15.5)).color(pal.text)));
+                ui.add_space(2.0);
+                match &self.autostart_status {
+                    Some(st) if st.installed => {
+                        badge(ui, pal, "已启用", pal.success, pal.success_bg);
+                    }
+                    Some(_) => {
+                        badge(ui, pal, "未启用", pal.text_secondary, pal.subtle);
+                    }
+                    None => {
+                        badge(ui, pal, "读取中…", pal.text_secondary, pal.subtle);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if link_button(ui, pal, "重新读取状态", !busy).clicked() {
+                        self.refresh_autostart();
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "登录 Windows 后自动启动 Lumen 到系统托盘（不弹出窗口），让定时开关灯与后端守护持续生效。优先使用最高权限的登录计划任务，失败时回退到当前用户的启动项；更高权限可保证 OpenRGB 稳定访问主板、内存等灯光设备。",
+                    )
+                    .font(body_font(12.8))
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            divider(ui, pal);
+            ui.add_space(2.0);
+
+            match self.autostart_status.clone() {
+                Some(st) => {
+                    let mech = if st.mechanism.trim().is_empty() { "—" } else { st.mechanism.trim() };
+                    let detail = if st.detail.trim().is_empty() { "—" } else { st.detail.trim() };
+                    kv_row(ui, pal, "当前机制", mech, true);
+                    kv_row(ui, pal, "详细信息", detail, true);
+                    ui.add_space(2.0);
+                    if st.installed {
+                        ui.horizontal(|ui| {
+                            if button(ui, pal, BtnKind::Standard, "关闭开机自启", None, !busy).clicked() {
+                                self.start_autostart_switch(false);
+                            }
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("关闭后，下次登录 Windows 时 Lumen 不会自动启动到托盘；当前正在运行的 Lumen 不受影响。")
+                                        .font(body_font(11.8))
+                                        .color(pal.text_tertiary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if button(ui, pal, BtnKind::Primary, "启用开机自启", Some(Icon::Check), !busy).clicked() {
+                                self.start_autostart_switch(true);
+                            }
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("启用后会注册登录启动任务；若系统拒绝最高权限计划任务，会自动回退为当前用户启动项。")
+                                        .font(body_font(11.8))
+                                        .color(pal.text_tertiary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if self.busy.load(Ordering::SeqCst) && self.pending_autostart {
+                        let (_, _) = info_bar(ui, pal, BarKind::Info, None, "正在更新开机自启设置，请稍候…", false, |_ui| ());
+                    }
+                }
+                None => {
+                    ui.add(
+                        egui::Label::new(RichText::new("正在读取开机自启状态…").font(body_font(12.5)).color(pal.text_secondary)).wrap(),
+                    );
+                }
+            }
+        });
+
+        // ---------------- 运行环境 ----------------
+        card(ui, pal, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.add(egui::Label::new(RichText::new("运行环境").font(bold_font(15.5)).color(pal.text)));
+            ui.add_space(2.0);
+            let version = if snap.version.trim().is_empty() { APP_VERSION } else { snap.version.trim() };
+            kv_row(ui, pal, "版本", &format!("Lumen v{version}"), false);
+            kv_row(
+                ui,
+                pal,
+                "配置文件",
+                if snap.paths.config.trim().is_empty() { "—" } else { snap.paths.config.as_str() },
+                true,
+            );
+            let backend_desc = if snap.backend.mock {
+                "演示模式（不控制真实硬件）"
+            } else if snap.backend.ok {
+                "已连接"
+            } else {
+                "未连接"
+            };
+            kv_row(ui, pal, "灯光后端", &format!("{} · {}", snap.backend.label, backend_desc), true);
+            let running = if snap.pid != 0 {
+                format!(
+                    "运行中（PID {}）· {}",
+                    snap.pid,
+                    if snap.mode == "manual" { "手动接管" } else { "自动模式" }
+                )
+            } else {
+                "守护未运行".to_string()
+            };
+            kv_row(ui, pal, "运行状态", &running, false);
+            let port = if snap.port != 0 { snap.port } else { self.port };
+            kv_row(ui, pal, "本地 API", &format!("127.0.0.1:{port}"), false);
+        });
+    }
 }
 
 // ===========================================================================
@@ -4290,6 +4524,7 @@ impl eframe::App for LumenApp {
                                     Page::Overview => self.ui_overview(ui, &pal, &snap),
                                     Page::Schedule => self.ui_schedule(ui, &pal, &snap),
                                     Page::Devices => self.ui_devices(ui, &pal, &snap),
+                                    Page::Settings => self.ui_settings(ui, &pal, &snap),
                                     Page::Logs => {}
                                 }
                                 ui.add_space(4.0);

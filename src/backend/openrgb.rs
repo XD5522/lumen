@@ -60,6 +60,8 @@ struct Controller {
     name: String,
     vendor: String,
     device_type: u32,
+    /// 当前激活的模式下标（-1 表示未知）。已经是目标模式时避免重复发送 UpdateMode，减少无谓的灯效重置/闪烁。
+    active_mode: i32,
     modes: Vec<Mode>,
     leds: usize,
 }
@@ -223,7 +225,7 @@ fn parse_controller(payload: &[u8], protocol: u32) -> Result<Controller, WireErr
     let _serial = r.string()?;
     let _location = r.string()?;
     let num_modes = r.u16()? as usize;
-    let _active_mode = r.i32()?;
+    let active_mode = r.i32()?;
     if num_modes > 4096 {
         return Err(WireError::Protocol("模式数量异常".into()));
     }
@@ -284,7 +286,7 @@ fn parse_controller(payload: &[u8], protocol: u32) -> Result<Controller, WireErr
     let _ = r.take(color_count.saturating_mul(4))?;
     // v5：额外 LED 名称列表与控制器 flags；这里不需要，直接结束解析。
 
-    Ok(Controller { name, vendor, device_type, modes, leds })
+    Ok(Controller { name, vendor, device_type, active_mode, modes, leds })
 }
 
 struct Client {
@@ -508,7 +510,7 @@ impl LightingBackend for OpenRgbBackend {
         }
 
         // 先验证所有选中设备都有可直控模式，避免只控制了一部分设备。
-        let mut plan: Vec<(u32, &Controller, usize, [u8; 3])> = Vec::new();
+        let mut plan: Vec<(u32, &Controller, usize, [u8; 3], bool)> = Vec::new();
         for (index, pos) in selected {
             let controller = &controllers[pos];
             if controller.leds == 0 {
@@ -524,7 +526,11 @@ impl LightingBackend for OpenRgbBackend {
                     controller.name
                 ))
             })?;
-            plan.push((index, controller, mode_index, color));
+            // 已经是目标模式且该模式没有亮度字段时跳过 UpdateMode：反复重设 Aura/DRAM 的 Direct 模式可能造成整机闪一下。
+            // 带亮度字段的设备（如部分显卡）仍需发送以把设备自身亮度拉到最大，交给 Lumen 统一缩放。
+            let already_target_without_brightness = controller.active_mode == mode_index as i32
+                && (controller.modes[mode_index].flags & MODE_FLAG_HAS_BRIGHTNESS) == 0;
+            plan.push((index, controller, mode_index, color, !already_target_without_brightness));
         }
         if plan.is_empty() {
             return Err(BackendError::Other(
@@ -533,10 +539,12 @@ impl LightingBackend for OpenRgbBackend {
         }
 
         let mut leds_updated = 0usize;
-        for (index, controller, mode_index, color) in &plan {
-            client
-                .send_mode(*index, controller, *mode_index)
-                .map_err(|e| self.map_error(e))?;
+        for (index, controller, mode_index, color, send_mode) in &plan {
+            if *send_mode {
+                client
+                    .send_mode(*index, controller, *mode_index)
+                    .map_err(|e| self.map_error(e))?;
+            }
             let colors = vec![*color; controller.leds];
             client.send_leds(*index, &colors).map_err(|e| self.map_error(e))?;
             leds_updated += controller.leds;
@@ -592,7 +600,7 @@ mod tests {
         push_str(&mut inner, "SN123");
         push_str(&mut inner, "HID: /dev/test");
         inner.extend_from_slice(&(modes.len() as u16).to_le_bytes());
-        inner.extend_from_slice(&1i32.to_le_bytes()); // active_mode = Direct
+        inner.extend_from_slice(&0i32.to_le_bytes()); // active_mode = 0（非 Direct，测试需要时由 Lumen 切换）
         for mode in modes {
             inner.extend_from_slice(mode);
         }
@@ -832,6 +840,18 @@ mod tests {
         let mode_update = log.iter().find(|(_, id, _)| *id == PACKET_UPDATE_MODE).unwrap();
         let selected = u32::from_le_bytes([mode_update.2[4], mode_update.2[5], mode_update.2[6], mode_update.2[7]]);
         assert_eq!(selected, 1);
+    }
+
+    #[test]
+    fn already_active_direct_without_brightness_skips_redundant_mode_write() {
+        // active_mode = 0 且唯一模式就是 Direct（无亮度字段）：不应再发送 UpdateMode，只写 LED。
+        let modes = vec![test_mode("Direct", MODE_FLAG_HAS_PER_LED_COLOR, 0, 0)];
+        let server = FakeServer::start(vec![controller_blob("Fake Aura", "TestVendor", 2, &modes)]);
+        let backend = test_backend(server.port);
+        let report = backend.apply(&LightFrame { on: true, color: Rgb { r: 10, g: 20, b: 30 }, brightness: 100, device_power: Vec::new() }).unwrap();
+        assert_eq!(report.leds_updated, 2);
+        let log = wait_for_packet(&server, PACKET_UPDATE_LEDS);
+        assert!(log.iter().all(|(_, id, _)| *id != PACKET_UPDATE_MODE), "already-active Direct must not be rewritten");
     }
 
     #[test]

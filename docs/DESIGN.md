@@ -1,6 +1,6 @@
 # Lumen 设计说明（原生桌面窗口 + 系统托盘版）
 
-> 对应版本：`0.2.0`（以 `Cargo.toml` 与 `src/` 实际实现为准）。Lumen 的主界面是原生桌面窗口与系统托盘，不是网页应用；本文描述当前实现，不把规划中的能力写成已有功能。
+> 对应版本：`0.2.1`（以 `Cargo.toml` 与 `src/` 实际实现为准）。Lumen 的主界面是原生桌面窗口与系统托盘，不是网页应用；本文描述当前实现，不把规划中的能力写成已有功能。
 
 ## 1. 总览与进程模型
 
@@ -52,7 +52,7 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 | 模块 | 职责 |
 | --- | --- |
 | `src/main.rs` | CLI 定义、无子命令默认 GUI、配置初始化、install/uninstall、进程管理、状态打印、离线定时编辑；`mod gui;` |
-| `src/gui.rs` | 原生窗口与自绘控件、四个页面（设备页逐台接管与独立方案）、系统托盘与托盘事件线程、后台耗时任务、主题/字体 |
+| `src/gui.rs` | 原生窗口与自绘控件、五个页面（定时规则编辑与多选目标、设备页逐台接管与独立方案、设置页开机自启与运行环境）、系统托盘与托盘事件线程、后台耗时任务、主题/字体 |
 | `src/guictl.rs` | `GuiSignals`：`show`（一次性）、`quit`（粘性）原子标志 |
 | `src/config.rs` | 配置模型与校验（含 `include_kinds`、`device_settings`）、路径解析、TOML 渲染、原子写入、FNV-1a 哈希、设备通配符匹配、`effective_device` 接管/方案解析 |
 | `src/schedule.rs` | 无副作用的定时引擎、时间/星期解析、事件键与冲突裁决 |
@@ -77,9 +77,9 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 - **字体**从系统加载：Windows 优先 Segoe UI、微软雅黑/黑体/宋体（常规与粗体），找不到时回退到 egui 默认字体；Linux/macOS 尝试 Noto CJK、文泉驿、Droid、苹方、华文黑体等路径。找不到任何中文字体时仍可运行，但中文可能显示为方块。不下载网络字体。
 - 自绘控件包括卡片、圆角按钮、图标按钮、ToggleSwitch（带平移动画）、亮度滑条、颜色色块、星期选择块、分段按钮、徽章、InfoBar、标签—值行、矢量图标等。
 
-### 2.2 布局与四个页面
+### 2.2 布局与五个页面
 
-- 左侧为自绘 `NavigationView` 风格侧栏（非紧凑 208 px；屏幕宽度小于 880 px 时收窄为 64 px 图标栏）：顶部 Logo 与「Lumen / 机箱灯光管家」，四个导航项「概览 / 定时 / 设备 / 日志」，底部显示“守护运行中/未运行”“已同步/同步中/后端未连接”徽章与版本、本地 API 端口。
+- 左侧为自绘 `NavigationView` 风格侧栏（非紧凑 208 px；屏幕宽度小于 880 px 时收窄为 64 px 图标栏）：顶部 Logo 与「Lumen / 机箱灯光管家」，五个导航项「概览 / 定时 / 设备 / 日志 / 设置」（设置使用齿轮图标，顺序与 `PAGES` 常量一致），底部显示“守护运行中/未运行”“已同步/同步中/后端未连接”徽章与版本、本地 API 端口。
 - 顶部页头：当前页面标题与副标题、右上角后端状态胶囊（演示模式 / `<后端> 已连接` / 后端未连接；点击跳到设备页）与主题切换按钮。
 - 页头下方按需显示全局 InfoBar：错误（可关闭）、后台操作进行中提示、成功通知（约 6 秒后自动消失）。
 
@@ -118,6 +118,16 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 **日志页**：
 
 - 「最近日志」卡：显示状态快照中最多 80 条日志，`时间 + 消息`，最新在上，可滚动；空时显示说明。
+
+**设置页（v0.2.1 新增）**：
+
+- 导航第 5 项「设置」（齿轮图标 `Icon::Settings`），副标题“开机自启、运行环境与版本信息”。两张卡片：「开机自启」与「运行环境」。
+- **状态缓存与读取时机**：`autostart_status: Option<AutostartSnap{installed, mechanism, detail}>`、`autostart_loaded`、`pending_autostart`。`refresh_autostart()` 调用 `lumen::service::autostart_status()` 并缓存（Windows 下查询计划任务/注册表，耗时几十 ms）。点击导航切到设置页时读取一次；`ui_settings` 首次进入且 `!autostart_loaded && !pending_autostart` 时再读一次；点击右上「重新读取状态」时读取；自启操作任务结束后由 `poll_task` 读取。**不在每帧绘制或约 220 ms 的状态轮询中查询**。
+- **「开机自启」卡片**：标题左侧齿轮圆形图标；标题旁徽标：`Some(installed=true)` 显示“已启用”（success）、`Some(_)` 显示“未启用”、`None` 显示“读取中…”；右上 `link_button` “重新读取状态”（`busy` 时禁用）。说明文字为“登录 Windows 后自动启动 Lumen 到系统托盘（不弹出窗口），让定时开关灯与后端守护持续生效。优先使用最高权限的登录计划任务，失败时回退到当前用户的启动项；更高权限可保证 OpenRGB 稳定访问主板、内存等灯光设备。”。分隔线后显示「当前机制」「详细信息」两行 `kv_row`（空值显示 `—`）。
+- 已启用时：标准按钮「关闭开机自启」，右侧提示“关闭后，下次登录 Windows 时 Lumen 不会自动启动到托盘；当前正在运行的 Lumen 不受影响。”；未启用时：主按钮「启用开机自启」（`Icon::Check`），右侧提示“启用后会注册登录启动任务；若系统拒绝最高权限计划任务，会自动回退为当前用户启动项。”。`busy && pending_autostart` 时卡片内显示 Info Bar「正在更新开机自启设置，请稍候…」；`None` 时显示“正在读取开机自启状态…”。
+- **后台操作**：`start_autostart_switch(enable)` 在 `busy` 时提示稍候；通过 `std::env::current_exe()` 取当前 exe、从只读快照取配置文件路径；置 `pending_autostart=true`，用 `spawn_task` 在 `lumen-gui-task` 后台线程调用 `lumen::service::install_autostart(&exe, &config)`（启用）或 `uninstall_autostart()`（关闭），**不持 Core 锁**。任务成功时 `poll_task` 把 service 返回的说明放入顶部成功通知；失败时放入 `global_error`（顶部 Error InfoBar）；无论成败只要 `pending_autostart` 为真就调用 `refresh_autostart()` 重新读取真实状态。
+- **「运行环境」卡片**：版本（`Lumen v{version}`，取快照 `version`，空时用 `APP_VERSION`）、配置文件（快照 `paths.config` 或 `—`）、灯光后端（`<后端 label> · 演示模式（不控制真实硬件） / 已连接 / 未连接`）、运行状态（`pid != 0` 时 `运行中（PID N）· 自动模式 / 手动接管`，否则“守护未运行”）、本地 API（`127.0.0.1:<port>`）。
+- 设置页不调用 Core、不改变灯光；自启操作只写系统自启注册项。权限状态由 `service.rs` 读取计划任务 XML 判断，详情见第 9 节。
 
 ### 2.3 数据流与耗时操作
 
@@ -175,7 +185,7 @@ Lumen 是一个单可执行文件（`lumen.exe`，Linux 下为 `lumen`）的机�
 | 从托盘重新打开 | — | WS ≈ 26 MB；CPU ≈ 0.02 秒 / 4 秒 |
 | 稳定性 | — | 进程稳定、窗口渲染正常（已截图验证） |
 
-同环境参考：OpenRGB 进程 WS ≈ 33 MB、私有 ≈ 10.7 MB。最终 **v0.2.0** Windows x64 release 为 **12,445,696 字节**，SHA-256 `77bcb39b7c3188bd57012354967badb0432487ebff53f4cb7934d3352c1e9656`；已做路径脱敏重建，二进制不含本机用户名、用户目录或源码盘路径、个人硬件型号字符串（扫描通过），与 `dist/lumen.exe` 同一哈希。
+同环境参考：OpenRGB 进程 WS ≈ 33 MB、私有 ≈ 10.7 MB。最终 **v0.2.1** Windows x64 release 为 **12,480,000 字节**，SHA-256 `3db80172ecd7258d38855cbe96869ba1809161bebb41de95020da8bc654181a5`；已做路径脱敏重建，二进制不含本机用户名、用户目录或源码盘路径、个人硬件型号字符串（扫描通过），与 `dist/lumen.exe` 同一哈希。
 
 **口径**：工作集（Working Set，常驻物理内存）显著下降，但私有提交量/Commit 在收托盘后仍约 400 MB（`wgpu`/DX12 与 显卡驱动/渲染栈的虚拟提交与驱动保留），不随工作集回收而消失；Task Manager 的“提交大小/Commit size”仍会显示约 400 MB。工作集不是私有内存，不能写成“总内存只有 2 MB”。CPU 为单核占比；不同 GPU/驱动、分辨率/刷新率、Windows 版本与实际状态会得到不同数值。
 
@@ -301,7 +311,7 @@ else:
 - **部分亮、部分灭的自动计划**下（例如全局熄灯但某台风扇的定向规则已触发为点亮，或反之），无论手动 on 还是 off 都与自动计划不完全一致，都会进入手动接管并统一覆盖全部受接管设备。
 - **重启后的手动接管**：`last_tick_at` 与 `override_state` 持久化。若停机期间没有启用规则的真实到点（即使规则/`targets` 被改过），重启后保留手动接管；若期间任一启用规则触发，启动时 `triggered=true`，清除手动接管并按各设备最近点补齐。首次运行（无 `last_tick_at`）不误判为到点，但 `Core::new` 仍执行启动同步。
 - 亮度/颜色不属于 on/off 手动接管，不改变 `mode`；灯光熄灭时只更新配置并在下次点亮时生效。
-- 手动接管不阻止每 2 秒失败重试或每 60 秒重同步，它们始终写入当前期望帧（手动接管时统一 on/off、`device_power=[]`）。
+- 手动接管不阻止每 2 秒失败重试，重试始终写入当前期望帧（手动接管时统一 on/off、`device_power=[]`）。每 60 秒周期任务不写灯，只做只读巡检（见 4.1）。
 
 ## 4. 同步、失败重试与持久化
 
@@ -327,15 +337,20 @@ tick():
     target = Spec::from_frame(frame)                      # on/color/brightness/device_power
     spec_changed = applied_spec != target
     retry_due    = !backend_ok && 距上次尝试 ≥ 2 秒
-    periodic_due =  backend_ok && 距上次成功 ≥ 60 秒
-    if force || (spec_changed && backend_ok) || retry_due || periodic_due: apply_target(...)
+    periodic_check_due = backend_ok && 距上次成功 ≥ 60 秒
+    if force || (spec_changed && backend_ok) || retry_due: apply_target(...)   # 只有这些路径写硬件
+    else if periodic_check_due: health_check()                               # 只读，不调用 apply
 ```
 
 - **`force=true` 的来源**：启动同步、手动 on/off、`auto`、`/api/refresh`、真实到点 triggered、backend 配置差异或热重载/界面切换 OpenRGB/Mock、界面逐台接管或应用方案（`commit_config(force_apply=true)`）。其中任何 backend 差异都会把 `force` 置为 true；只有连接/进程字段变化才走 `switch_backend`，设备筛选/独立方案变化仅走轻量后端重建后再强制应用。规则新增/编辑/启停/删除本身不直接 force，但若新的每设备计划使目标帧 `Spec` 改变且后端正常，会走 `spec_changed` 立即应用；若后端异常则等重试窗口。若 `was_override=false` 或刚结束手动接管且帧为部分熄灭，会记录“按设备定时目标：<设备名> 保持熄灭”。
 - **失败重试**：应用失败后 `backend_ok=false`，此后每次达到 ≥2 秒间隔就重试，直到成功；期间目标变化会在下一次重试时带上最新目标。
-- **周期幂等同步**：后端正常且距上次成功 ≥60 秒时，重新发现设备并把当前整帧目标再写一遍；内容未变、未恢复时不重复写日志。
+- **每 60 秒只读巡检（v0.2.1 防闪烁修复）**：后端正常且距上次成功 ≥60 秒时只调用 `health_check()`，不调用 `apply_target()`、不发送 `UpdateMode`、不写 LED。`health_check()` 只执行 `backend.discover()`：
+  - 成功：`devices = 新设备清单`、`last_success = now`、`backend_ok = true`、清除 `backend_error`。用签名 `[(name, leds, scheme)]` 仅统计 `selected=true` 的设备；若签名与旧设备列表不同（已接管集合/数量/LED 数/方案变化），置 `applied_spec = None`，下一轮 `reconcile_at` 走 `spec_changed` 按需重写；未变化则不写灯。
+  - 失败：`backend_ok = false`、记录错误；仅在错误文本变化时记录一次“后端巡检失败：…”；清空 `last_apply_attempt`；若为 `BackendError::Unavailable` 同时调用 `supervisor.maintain(false)` 尝试拉起托管 OpenRGB。下一轮 `retry_due` 立即为真，进入正常自动重试/拉起；恢复后按当前目标写入。
+  - 因此现在没有周期性硬件写入：颜色/亮度/开关、定时真实到点、手动指令、规则/设备方案/接管变化、`/api/refresh`（`refresh_now` 强制应用）与失败重试才会写硬件。外部程序改写灯光不会在 60 秒内被自动覆盖，需要时使用刷新或在界面点「刷新设备」。
+  - **修复口径**：该改动修复“每隔几分钟整个机箱闪一下”的周期性整帧重写；是否完全消除实际灯效闪烁仍待用户实机观察确认，不写成已验证“不再闪”。
 - 应用成功：`persisted.lights_on = frame.on`、`applied_spec = Spec::from_frame(frame)`、清空错误、刷新 `devices` 快照、`last_success = now`，调用 `supervisor.maintain(true)` 回收已退出子进程并保存状态。应用后会用新发现的设备清单重算 `build_frame(now, false)`；若与刚写入的帧不一致（例如首次启动时设备列表为空，先用全量最近规则生成临时帧），把 `applied_spec=None`，下一次 tick 立即补齐按设备计划。日志按 `frame.on`、是否存在 `device_power` 熄灭项显示“熄灭 / 点亮（部分设备按定时熄灭）/ 点亮”。失败：保留上次成功的 `applied_spec`/`lights_on`，记录 `backend_error`、`in_sync=false`；仅当错误为 `BackendError::Unavailable`（TCP 连接失败）时调用 `supervisor.maintain(false)` 尝试拉起 OpenRGB；协议错误或设备无 Direct 模式不会触发重启。
-- 设备发现只在后端 `apply`（含周期重同步）或独立命令 `lumen devices` 时进行；预览校验失败不写入任何硬件。
+- 设备发现只在后端 `apply`、每 60 秒只读巡检 `health_check()` 内的 `discover()` 或独立命令 `lumen devices` 时进行；`discover()` 只读、不写硬件。预览校验失败不写入任何硬件，巡检成功也不会仅因设备清单未变而写灯。
 
 ### 4.2 持久化与日志
 
@@ -456,14 +471,14 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 
 ### 5.5 Mock 后端
 
-- 固定三台设备：`演示主板 · Aura Addressable`（Demo ASUS，主板，24 LED）、`演示机箱风扇 ×3`（Demo Lian Li，机箱风扇，48 LED）、`演示内存条 · RGB`（Demo G.SKILL，内存，10 LED）。
+- 固定三台设备：演示主板（演示厂商 A，主板，24 LED）、`演示机箱风扇 ×3`（演示厂商 B，机箱风扇，48 LED）、`演示内存条 · RGB`（演示厂商 C，内存，10 LED）。
 - 复用同一套 `apply_device_settings`/`effective_device` 规则：默认 `include_kinds` 只命中主板与机箱风扇，因此默认接管 2/3 台、共 72 颗 LED；内存条默认不接管但显示在列表中，可单台 `enabled=true` 打开。
 - 打开内存条并设 `mode=custom`、`color=#FF8800`、`brightness=42` 时，`discover()` 返回 3 台全部 `selected=true`，内存条 `scheme=custom`、`scheme_color=#FF8800`、`scheme_brightness=42`，`apply` 的 `leds_updated=24+48+10=82`。
 - 没有接管设备时 `apply` 返回错误“没有设备被接管，请检查 include/include_kinds/exclude 或单设备接管设置。”；只把最近一帧保存在内存里用于演示/测试，不访问硬件或系统灯光接口。CLI 与界面都会明确标记演示模式。
 
 **ARGB 灯区 LED 数量（OpenRGB 侧配置，真实部署修复）**
 
-- OpenRGB 控制器解析把各区域报告的 `leds_count` 累加为该设备的总 LED 数；`leds_count=0` 的灯区不贡献 LED，Lumen 的 1050 更新只会写设备报告的总 LED 数。ASUS Aura USB 主板曾把 `Addressable RGB Header 1/2/3` 报告为 0 颗（`leds_max=500`），导致主板设备只报告 1 颗本体 LED（加显卡 4 颗），机箱 ARGB 风扇/灯带完全收不到 Lumen 的关灯写入。
+- OpenRGB 控制器解析把各区域报告的 `leds_count` 累加为该设备的总 LED 数；`leds_count=0` 的灯区不贡献 LED，Lumen 的 1050 更新只会写设备报告的总 LED 数。本机主板（USB ARGB 控制器）曾把 `Addressable RGB Header 1/2/3` 报告为 0 颗（`leds_max=500`），导致主板设备只报告 1 颗本体 LED（加显卡 4 颗），机箱 ARGB 风扇/灯带完全收不到 Lumen 的关灯写入。
 - 修复通过 OpenRGB SDK 的 **ResizeZone** 请求（packet 1000，payload 为 `zone_idx u32`、`new_size u32`）把三个 ARGB 灯区各设为 100 颗；OpenRGB 持久化到 `%APPDATA%\OpenRGB\Configuration.json`，重启新的 OpenRGB 进程后仍为 100/100/100。之后主板设备为 301 颗 LED（1+100+100+100），Lumen `off` 写黑全部 301 颗，用户确认机箱灯熄灭。
 - **Lumen 当前不发送 packet 1000，也不自动猜测 ARGB 接口长度或提供独立的灯带长度配置字段**；灯区长度需在 OpenRGB GUI 的 Resize Zones（或同等 OpenRGB 工具/SDK）中配置并持久化，再由 Lumen 重新发现/同步。100 只是本次配置值，实际上限由 OpenRGB 报告的 `leds_max`（本次 500）决定。若 OpenRGB 重置后灯区又为 0，需要重新调整。
 
@@ -513,7 +528,7 @@ else (Inherit): 返回 frame.led_color() = global_color.scale(global_brightness)
 | 方法 | 路径 | 请求 | 成功响应 | 错误 |
 | --- | --- | --- | --- | --- |
 | GET | `/` | 无 | `200 {"service":"lumen","ok":true,"interface":"native-desktop","message":"…"}`；`message` 说明 Lumen 使用原生桌面窗口与系统托盘，此端口仅供本机命令行 API 使用 | —（根路径不在 API 守卫范围内） |
-| GET | `/api/health` | 无 | `200 {"ok":true,"service":"lumen","version":"0.2.0","pid":<u32>}` | `403` Host 非本机/端口不符 |
+| GET | `/api/health` | 无 | `200 {"ok":true,"service":"lumen","version":"0.2.1","pid":<u32>}` | `403` Host 非本机/端口不符 |
 | GET | `/api/status` | 无 | `200`，完整状态 JSON（见下） | `403` Host 守卫 |
 | POST | `/api/power` | `{"on": true 或 false}` | `200`，状态；进入/保持自动或手动接管并立即尝试应用 | `400` 缺少布尔 `on`；`403` 跨站写/坏 Host |
 | POST | `/api/toggle` | 无（忽略请求体） | `200`，状态；按最近成功状态取反并立即尝试应用 | `403` |
@@ -604,22 +619,22 @@ CLI `lumen status --json` 会在 HTTP 状态基础上追加 `autostart: {install
 
 `cargo test` 运行各模块单元测试与 `tests/e2e.rs` 集成测试：
 
-- **单元测试（当前 65 个，全部通过）**：
+- **单元测试（当前 66 个，全部通过）**：
   - 定时引擎：默认跨夜、睡眠补齐、仅工作日规则周末保持熄灭与周一恢复、无规则默认点亮、同分钟熄灭优先、事件键名称不变/动作变化、解析与规范化、重复星期拒绝；`targets` 匹配设备名/`厂商 名称` 通配符、空 targets=全部；`build_schedule` 校验并规范化 targets（排序、重复/空/超长/超过 64 项拒绝）；`evaluate_for_device` 只取适用规则、无适用规则默认点亮。
   - 配置：默认配置 TOML 往返、内置 `EXAMPLE_TOML` 校验、非法颜色/亮度/时间/重名/空星期拒绝、通配符、颜色缩放、日期序列化；默认只接管主板/机箱等六类（显卡、内存、键盘、手柄不接管）；`device_settings` 的 `enabled` 强制纳入/排除、自定义方案与通配符匹配；重复 key、空 key/类别、非法颜色或亮度（含 `mode=inherit/off`）被拒绝；`device_settings` 序列化往返。
   - 核心状态机（Mock + 临时目录）：自动/手动切换与真实到点恢复、toggle、恢复自动、规则新增/编辑/启停/删除不误清手动接管且不伪装成到点、新增已过去的规则不会翻转手动熄灭且次日真实到点才结束、非法/重复规则无副作用、亮度/颜色持久化与熄灭时不重写、空文件忽略、连续两次相同哈希才热重载、坏配置保留旧值并修复恢复、状态往返与状态 JSON 结构；**定向定时与编辑**（全局 23:30 Off + 仅针对风扇的 22:30 Off：到 22:30 仅风扇 `auto_on/desired_on=false`、主板仍亮、汇总 `on=true`、25 颗总 LED 中仅写非熄设备；`update_schedule_at` 改名/改 targets 为仅主板后风扇恢复亮、主板目标灭、配置落盘、`schedules[].targets` 更新；随后手动关灯使全部受接管设备 `desired_on=false`、`mode=manual`；手动期间再编辑规则仍保持 override；恢复自动后按定向规则主板亮/风扇灭；重名（与其他规则同名）与越界下标被拒绝且原规则不变）；逐台接管内存条、设自定义 `#FF8800/55%`、切到保持熄灭、取消风扇接管，验证状态字段、配置落盘、全局颜色/亮度不变、日志走“设备接管范围/独立灯光方案已更新”而非“切换灯光后端”。
-  - OpenRGB 后端：内置 `FakeServer`（真实 TCP 套接字的假 SDK 服务端）验证帧，覆盖控制器/模式解析、只读 discover 不写硬件、Direct 选择与逐灯缩放、设备亮度拉满、熄灭写全黑、无 Direct 时回退逐灯模式、无可控模式时报设备名且不写任何模式/LED、include/exclude 仅写选中设备、连接失败错误。
+  - OpenRGB 后端：内置 `FakeServer`（真实 TCP 套接字的假 SDK 服务端；v0.2.1 起默认 `active_mode=0`，覆盖首次切换到 Direct 的路径）验证帧，覆盖控制器/模式解析（含 `active_mode`）、只读 discover 不写硬件、Direct 选择与逐灯缩放、设备亮度拉满、熄灭写全黑、无 Direct 时回退逐灯模式、无可控模式时报设备名且不写任何模式/LED、include/exclude 仅写选中设备、连接失败错误；v0.2.1 新增 `already_active_direct_without_brightness_skips_redundant_mode_write` 验证已处于无亮度字段的目标 Direct 时跳过 `UpdateMode`、只写 LED，带亮度字段时仍发送 `UpdateMode`。
   - OpenRGB 托管：本机地址判断、默认关闭、远程主机不拉起并报错去重、缺失可执行文件只报告一次且不启动、健康时不拉起、指数退避序列等。
   - 本地 API：`host_allowed` 仅允许回环 Host 与实际端口、`allowed_origins` 仅回环源等。
   - 其他：Mock 后端（默认只接管主板与机箱风扇 72 LED、内存条显式纳入并自定义、`include` 在白名单时清空 `include_kinds`、显式 `enabled=false` 排除默认设备、无接管时报错）、自启命令行引号与 `gui --minimized`、自启状态返回、HTTP 客户端响应解析（Content-Length/chunked/错误/不可用/溢出保护）、`GuiSignals` 一次性 show 与粘性 quit、Windows 标准句柄分离安全性等。
-- **集成测试（当前 7 个，`tests/e2e.rs`；v0.2.0 上全部通过）**：只使用 Mock 后端、`target/test-tmp` 下独立临时目录与随机端口。前 6 个以**无界面 `lumen daemon`** 运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、CLI schedule CRUD 及离线/在线路径、配置热重载（有效/坏配置/空文件/修复恢复）、HTTP 端点及校验（含无界面模式下 `/api/gui/show` 返回 409）、`stop` 停止并释放端口等，每个 daemon 由 Drop guard 兜底关闭。第 7 个测试用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式的 `/api/gui/show` 一次性信号、Host/Origin/Sec-Fetch-Site 防护（含 CLI 与同源请求不被误伤），以及 `/api/shutdown` 后后台线程无需 GUI 循环也能自行退出并释放端口。**不调用 `install`/`uninstall`，不创建原生窗口，不触碰真实硬件。**
+- **集成测试（当前 7 个，`tests/e2e.rs`；v0.2.1 上全部通过）**：只使用 Mock 后端、`target/test-tmp` 下独立临时目录与随机端口。前 6 个以**无界面 `lumen daemon`** 运行，覆盖健康检查与状态、on/off/auto/brightness/color 与持久化、CLI schedule CRUD 及离线/在线路径、配置热重载（有效/坏配置/空文件/修复恢复）、HTTP 端点及校验（含无界面模式下 `/api/gui/show` 返回 409）、`stop` 停止并释放端口等，每个 daemon 由 Drop guard 兜底关闭。第 7 个测试用库 API 直接驱动 `spawn_gui_backend + GuiSignals + Mock Core`（**不创建窗口/托盘**），验证 GUI 模式的 `/api/gui/show` 一次性信号、Host/Origin/Sec-Fetch-Site 防护（含 CLI 与同源请求不被误伤），以及 `/api/shutdown` 后后台线程无需 GUI 循环也能自行退出并释放端口。**不调用 `install`/`uninstall`，不创建原生窗口，不触碰真实硬件。**
 
 ### 验证边界（诚实说明）
 
 - OpenRGB 线协议既有内置 **Fake OpenRGB server** 自动测试，也已在当前真实部署环境完成真实 OpenRGB 托管、主板/显卡/内存写入与机箱 ARGB 灯区修复验证（见下）；**其它 OpenRGB 版本、其它主板/机箱/内存条与更多真实 RGB 硬件的完整兼容性未验证**。
-- **真实部署环境已验证的事实（v0.2.0，两条 RGB DDR5 内存条；OpenRGB 1.1 便携版 `%LOCALAPPDATA%\Programs\OpenRGB\OpenRGB.exe`，由 Lumen 以管理员权限托管 `OpenRGB.exe --server`、不带 `--no-gui`）**：安装 PawnIO 2.2.0 并重启 OpenRGB 后识别到 **6 台设备**：ASUS 主板、独立显卡、两条 `ENE DRAM` 内存（本机两条 RGB DDR5 内存条，每条 8 颗 LED）、键盘、手柄。默认六类策略仍只接管主板；用户通过设备页真实点击打开显卡接管并重启保留，配置 `[[backend.device_settings]]` 写入 `key = "ENE DRAM"`、`enabled = true`、`mode = "inherit"` 同时接管两条同名内存条。当前选中 **4/6 台**（ASUS 主板 + 独立显卡 + 两条 ENE DRAM）、**321 颗 LED**（主板 301 + 显卡 4 + 内存 16），均 `scheme=inherit`、跟随全局 `#4FC3F7`、亮度按用户设置为 **100%**、`in_sync=true`；键盘与 手柄未接管。已用 `lumen off` / `lumen auto` 验证真实写入；主板三个 `Addressable RGB Header` 原被报告 0 颗 LED，经 OpenRGB ResizeZone 各设 100 后主板为 301 颗（1+100+100+100），`lumen off` 写黑后用户确认机箱灯正常熄灭，OpenRGB 重启后灯区长度仍为 100/100/100。隔离无界面测试实例连接真实 OpenRGB，对真实主板应用独立自定义方案 `#FF8800 · 60%` 并成功同步（`scheme=custom, scheme_color=#FF8800, scheme_brightness=60, in_sync=true`），随后恢复全局；当前正式实例为 `#4FC3F7`、亮度 100%。**正式 v0.2.0 实例本地 API 实测**：POST 新增定向 `ENE DRAM` 规则（`targets`/`targets_label` 正确）；PUT 编辑已有规则（改名/时间/星期/启停/多 targets）成功；DELETE 删除后恢复原 2 条规则且 `in_sync=true`，测试规则已清理、无残留。**尚未验证**其它内存品牌/型号、键盘/手柄接管写入、显卡独立自定义方案、其它硬件/OpenRGB 版本。
-- **Windows 计划任务 / Linux systemd 的验证边界**：自动化测试不调用 `install`/`uninstall`。本机正式安装时 `install` 已成功注册登录计划任务 `Lumen Lighting Daemon`（`State=Ready`、`RunLevel=Highest`、动作 `lumen.exe --config ... gui --minimized`）并移除了旧 HKCU Run 值；但**本次没有注销/重启实测登录自动触发**。HKCU Run 普通权限回退路径此前已在 `%LOCALAPPDATA%` 副本上人工烟测通过（写入与移除）；Linux systemd 用户服务未验证。
-- **原生 GUI / 托盘已在实机验证的事实**：窗口真实启动，`docs/screenshot-native.png` 保留为真实 OpenRGB 后端示意图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台；不是临时 v0.1.0 文案构建的截图）；窗口、中文字体与四个视图的基础布局正常。**收托盘新实现**：对窗口执行 `CloseMainWindow`（`WM_CLOSE`）后，进程仍存活且 `Responding=true`，窗口被最小化并带 `WS_EX_TOOLWINDOW` 工具窗口样式，任务栏不显示 Lumen 图标，CPU 空闲、WS 约 2 MB；运行 `lumen open` 后恢复 `WS_EX_APPWINDOW`、执行 `SW_RESTORE` 并置前，任务栏图标与标题恢复、`Responding=true`。**`--minimized` 启动**实测处于最小化/工具窗口状态（iconic、扩展样式 `0x190`）、CPU 约 0.02 秒 / 4 秒、本机 API 正常，`lumen open` 可恢复。`/api/gui/show`、连续收托盘→显示多次、托盘最小化状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与「应用方案/取消」布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为测试数据）；真实 OpenRGB 的逐台接管/独立方案底层链路由 65 个单元测试、上述真实主板自定义方案测试，以及用户通过界面真实点击打开独立显卡接管、重启后保留配置并与主板一起按全局颜色点亮验证。**v0.2.0 新界面验证**：规则编辑按钮/多选适用设备选择器、离线/未知 target 警示行，以及 HSV 调色盘（色轮/明度/实时 HEX 预览/收起不绘制）已集成到最终 `src/gui.rs`；其下层 targets 校验/匹配、`update_schedule_at`、每设备求值与手动覆盖逻辑由 65 个单元测试覆盖，native-ui 在隔离 Mock 实例验证了这些新界面的布局与交互（临时构建截图显示 v0.1.0 文案，不作为正式截图引用），真实 GUI 用户确认 ARGB 关灯正常。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（收托盘流程通过 `CloseMainWindow`/`WM_CLOSE` 实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
+  - **真实部署环境已验证的事实（v0.2.1 实机部署）**：当前为两条 RGB DDR5 内存条；OpenRGB 1.1 便携版位于 `%LOCALAPPDATA%\Programs\OpenRGB\OpenRGB.exe`，由 Lumen 以管理员权限托管 `OpenRGB.exe --server`（不带 `--no-gui`）。安装 PawnIO 2.2.0 并重启 OpenRGB 后共枚举 **6 台设备**：主板、独立显卡、两条 `ENE DRAM` 内存（每条 8 颗 LED）、键盘、手柄。默认六类策略仍只接管主板；用户通过设备页真实点击打开显卡接管并重启保留，配置 `[[backend.device_settings]]` 写入 `key = "ENE DRAM"`、`enabled = true`、`mode = "inherit"` 同时接管两条同名内存条。**v0.2.1 实际部署运行结果**：`version=0.2.1`、`on=true`、`mode=auto`、`in_sync=true`；启动约 12 秒时已发现并选中 **4/4 台**（主板 + 独立显卡 + 两条 ENE DRAM），共 **321 颗 LED**（主板 301 + 显卡 4 + 内存 16），均 `scheme=inherit`、当前全局颜色 `#B2E6F7`、亮度按用户设置为 **100%**；键盘与手柄随后热插拔发现、未接管（最终枚举 6 台、选中 4 台）。此前已用 `lumen off` / `lumen auto` 验证真实写入；主板三个 `Addressable RGB Header` 原被报告 0 颗 LED，经 OpenRGB ResizeZone 各设 100 后主板为 301 颗（1+100+100+100），`lumen off` 写黑后用户确认机箱灯正常熄灭，OpenRGB 重启后灯区长度仍为 100/100/100。隔离无界面测试实例连接真实 OpenRGB，对真实主板应用独立自定义方案 `#FF8800 · 60%` 并成功同步（`scheme=custom, scheme_color=#FF8800, scheme_brightness=60, in_sync=true`），随后恢复全局；当前正式实例为 `#B2E6F7`、亮度 100%。正式实例本地 API（v0.2.0 实测）已验证 POST 新增定向 `ENE DRAM` 规则（`targets`/`targets_label` 正确）、PUT 编辑已有规则（改名/时间/星期/启停/多 targets）成功、DELETE 删除后恢复原 2 条规则且 `in_sync=true`，测试规则已清理、无残留。**闪烁修复口径**：每 60 秒只读巡检、已处于无亮度目标 Direct 时跳过重复 `UpdateMode` 的修复已通过单测并部署到 v0.2.1；实际观感是否完全消除仍待用户实机观察确认，不写成已验证“不再闪”。**尚未验证**其它内存品牌/型号、键盘/手柄接管写入、显卡独立自定义方案、设置页按钮的真实鼠标点击、其它硬件/OpenRGB 版本。
+  - **Windows 计划任务 / Linux systemd 的验证边界**：自动化测试不调用 `install`/`uninstall`。正式安装的计划任务为 `Lumen Lighting Daemon`（`State=Ready`、`Principal.RunLevel=Highest`，动作 `lumen.exe --config ... gui --minimized`），HKCU Run 中无 `Lumen` 值（旧值已自动移除）。**v0.2.1 实际部署后 `lumen status` 自启行实测显示** `Windows 计划任务（登录时触发） · 已安装，使用最高权限运行`，证明 `service.rs` 改为读取任务 XML `<RunLevel>HighestAvailable</RunLevel>`（兼容 `Highest`）判断最高权限的修复生效；设置页与 CLI 共用该判定并将显示最高权限。**登录自动触发仍未通过注销/重登实测**；HKCU Run 普通权限回退此前在 `%LOCALAPPDATA%` 副本人工烟测通过；Linux systemd 用户服务未验证。
+  - **原生 GUI / 托盘已在实机验证的事实**：窗口真实启动，`docs/screenshot-native.png` 保留为真实 OpenRGB 后端示意图（深色主题、OpenRGB SDK 已连接、真实设备、默认仅接管主板 1/2 台；截图为旧版四页面导航，不是临时 v0.1.0 文案构建的截图）；窗口、中文字体与五个页面的基础布局正常。**收托盘新实现**：对窗口执行 `CloseMainWindow`（`WM_CLOSE`）后，进程仍存活且 `Responding=true`，窗口被最小化并带 `WS_EX_TOOLWINDOW` 工具窗口样式，任务栏不显示 Lumen 图标，CPU 空闲、WS 约 2 MB；运行 `lumen open` 后恢复 `WS_EX_APPWINDOW`、执行 `SW_RESTORE` 并置前，任务栏图标与标题恢复、`Responding=true`。**`--minimized` 启动**实测处于最小化/工具窗口状态（iconic、扩展样式 `0x190`）、CPU 约 0.02 秒 / 4 秒、本机 API 正常，`lumen open` 可恢复。`/api/gui/show`、连续收托盘→显示多次、托盘最小化状态下 `/api/shutdown` 干净退出并释放端口均已验证；GUI 运行期间用 CLI 改颜色/亮度、开关、恢复自动、新增定时均写入同一个 Core 并出现在日志。**新「设备」页验证边界**：设备卡片、接管 Toggle、三种方案分段按钮、自定义颜色/亮度编辑器与「应用方案/取消」布局已在隔离 Mock 测试实例中渲染检查（`docs/screenshot-devices.png` 为其中的设备卡片示意，状态为测试数据）；真实 OpenRGB 的逐台接管/独立方案底层链路由 66 个单元测试、上述真实主板自定义方案测试，以及用户通过界面真实点击打开独立显卡接管、重启后保留配置并与主板一起按全局颜色点亮验证。**v0.2.0 新增界面（沿用至 v0.2.1）**：规则编辑按钮/多选适用设备选择器、离线/未知 target 警示行，以及 HSV 调色盘（色轮/明度/实时 HEX 预览/收起不绘制）已集成到最终 `src/gui.rs`；其下层 targets 校验/匹配、`update_schedule_at`、每设备求值与手动覆盖逻辑由单元测试覆盖，native-ui 在隔离 Mock 实例验证了布局与交互（临时构建截图显示 v0.1.0 文案，不作为正式截图引用），真实 GUI 用户确认 ARGB 关灯正常。**v0.2.1 设置页**：第 5 个导航项「设置」（齿轮图标）含「开机自启」与「运行环境」两张卡片；布局及已启用/未启用两种样式由 native-ui 在隔离 Mock 实例验证（`target/gui-settings-nu-1.png` 等为临时验证截图，不作为正式发布截图引用）。**设置页「启用开机自启 / 关闭开机自启」按钮的真实鼠标点击尚未实测**；底层 service 安装/卸载与 CLI 先前已烟测，v0.2.1 实机 `lumen status` 已验证最高权限显示，设置页将显示最高权限。**我方自动化 CUA 授权超时，未完成真实鼠标逐项点击**新设备页的 Toggle、色块、输入框、滑块与「应用方案」按钮；托盘菜单/图标点击与 rfd 文件选择框同样未逐项通过真实鼠标验证（收托盘流程通过 `CloseMainWindow`/`WM_CLOSE` 实测）。GUI 没有自动化像素/截图回归测试，集成测试不创建窗口。
 - 开发环境注意：在受限策略下，源码目录等受限位置构建的未签名原生程序写入 `%APPDATA%` 或注册表可能被拒绝；把 exe 复制到 `%LOCALAPPDATA%\Programs\Lumen` 运行是已验证可用的方式，也是内置测试把临时目录放在 `target/test-tmp` 的原因之一。
 
 ## 11. 已知限制
@@ -633,5 +648,5 @@ CLI `lumen status --json` 会在 HTTP 状态基础上追加 `autostart: {install
 - `manage_server` 仅支持本机 OpenRGB；远程 SDK Server 需自行保持运行；Lumen 不安装 OpenRGB 或其驱动。
 - 退出/卸载 Lumen 不结束托管的 OpenRGB 进程，需要时手动退出；切换后端或热重载改后端时会结束当前 supervisor 自己拉起的旧 OpenRGB，但不会结束外部启动的进程。
 - 原生窗口/托盘是 Windows 主要路径；Linux/macOS 下托盘与窗口显示/隐藏部分依赖 egui 视口指令（非 Windows 的 Win32 显示/关闭辅助为空操作），未做与 Windows 等价的完整验证；字体缺失时中文可能显示为方块。
-- UI 已支持新增/编辑/启停/删除规则，但仍不提供规则排序、按控制器下标指定目标、或系统托盘以外的最小化/自启设置页面；主题手动切换只在本次运行内生效。
-- 当前 v0.2.0 真实部署环境已验证 OpenRGB 1.1 托管、6 台设备识别（ASUS 主板、独立显卡、两条 ENE DRAM、键盘、手柄）、默认仅接管主板、界面接管独立显卡并重启保留、同名 ENE DRAM 同时接管、当前 4/6 台 321 颗 LED 真实写入（`in_sync=true`、`#4FC3F7`、亮度 100%）、正式实例本地 API 的 POST/PUT/DELETE 定向规则编辑与清理、主板真实自定义方案、ARGB 灯区 ResizeZone 后的 301 颗 LED 全黑与机箱灯熄灭，以及收托盘后的 CPU/工作集优化。**尚未逐项验证**：键盘/手柄/更多设备及内存兼容性、真实显卡的独立自定义方案、新型号/厂商硬件、更广泛的真实鼠标逐项点击（调色盘/规则编辑/多选布局已由 native-ui 隔离 Mock 验证）、注销重登后计划任务自动触发、Linux systemd 安装。请先在演示模式确认定向规则、设备方案与调色盘，再在目标机器上逐步验证。当前版本 `0.2.0`，许可 MIT（见仓库 `LICENSE`）。
+- UI 已支持新增/编辑/启停/删除规则，并新增「设置」页管理开机自启（优先 HIGHEST 计划任务、失败回退 HKCU Run）及查看运行环境/版本；但仍不提供规则排序、按控制器下标指定目标、或独立的最小化/主题持久化设置页；主题手动切换只在本次运行内生效。
+- 当前 v0.2.1 实机部署已验证 OpenRGB 1.1 托管、6 台设备枚举（主板、独立显卡、两条 ENE DRAM、键盘、手柄）、默认仅接管主板、界面接管独立显卡并重启保留、同名 ENE DRAM 同时接管、启动约 12 秒时 4/4 台共 321 颗 LED 真实写入（`version=0.2.1`、`on=true`、`mode=auto`、`in_sync=true`、`#B2E6F7`、亮度 100%）、正式实例本地 API 的 POST/PUT/DELETE 定向规则编辑与清理（v0.2.0 实测）、主板真实自定义方案、ARGB 灯区 ResizeZone 后的 301 颗 LED 全黑与机箱灯熄灭、CLI status 最高权限显示，以及收托盘后的 CPU/工作集优化。**闪烁修复已部署，但实际机箱观感是否完全消除仍待用户确认**；**尚未逐项验证**：设置页按钮的真实鼠标点击、其它内存/设备兼容性、真实显卡的独立自定义方案、更广泛的真实鼠标逐项点击（调色盘/规则编辑/多选及设置页布局已由 native-ui 隔离 Mock 验证）、注销重登后计划任务自动触发、Linux systemd 安装。请先在演示模式确认定向规则、设备方案与调色盘，再在目标机器上逐步验证。当前版本 `0.2.1`，许可 MIT（见仓库 `LICENSE`）。

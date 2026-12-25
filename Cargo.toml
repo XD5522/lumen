@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Lumen 机箱灯光管家：通过 OpenRGB SDK 控制机箱灯光，并支持可靠的定时开关"
 license = "MIT"
