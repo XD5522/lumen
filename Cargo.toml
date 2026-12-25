@@ -1,0 +1,42 @@
+[package]
+name = "lumen"
+version = "0.1.0"
+edition = "2024"
+description = "Lumen 机箱灯光管家：通过 OpenRGB SDK 控制机箱灯光，并支持可靠的定时开关"
+license = "MIT"
+
+[lib]
+name = "lumen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+toml = "0.8"
+rfd = "0.15.4"
+tray-icon = { version = "0.21.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Windows 上使用 wgpu（DX12）渲染；本机实测 glow/OpenGL 会只得到空白窗口。
+eframe = { version = "0.31.1", default-features = false, features = ["wgpu", "default_fonts"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = "0.31.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

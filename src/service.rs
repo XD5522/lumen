@@ -1,0 +1,352 @@
+//! 开机自启 / 后台常驻的安装与卸载。全部通过系统原生机制完成，不生成需要用户逐个运行的脚本。
+//! - Windows：优先注册登录计划任务（最高权限，便于托管需要管理员权限的 OpenRGB）；普通权限下自动回退到
+//!   当前用户 `HKCU\...\Run` 启动项，登录后静默启动到系统托盘。
+//! - Linux：systemd 用户服务（Restart=on-failure）。
+
+use std::path::Path;
+
+/// Windows 计划任务名称。
+pub const TASK_NAME: &str = "Lumen Lighting Daemon";
+/// Windows 当前用户启动项（注册表 Run）的值名。
+pub const RUN_VALUE: &str = "Lumen";
+
+/// 返回自启是否已安装及说明。
+#[derive(Clone, Debug)]
+pub struct AutostartStatus {
+    pub installed: bool,
+    pub mechanism: String,
+    pub detail: String,
+}
+
+/// 生成计划任务 / 启动项 / systemd 使用的命令行（测试可见）。
+/// 登录后启动的是原生桌面界面（默认隐藏到系统托盘），不是无界面 daemon。
+pub fn autostart_command_line(exe: &Path, config: &Path) -> String {
+    format!("\"{}\" --config \"{}\" gui --minimized", exe.display(), config.display())
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Output};
+    use std::ptr::null_mut;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(hkey: *mut c_void, subkey: *const u16, options: u32, desired: u32, result: *mut *mut c_void) -> i32;
+        fn RegSetValueExW(hkey: *mut c_void, value_name: *const u16, reserved: u32, value_type: u32, data: *const u8, data_len: u32) -> i32;
+        fn RegQueryValueExW(hkey: *mut c_void, value_name: *const u16, reserved: *mut u32, value_type: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+        fn RegDeleteValueW(hkey: *mut c_void, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    fn schtasks(args: &[&str]) -> Result<Output, String> {
+        let mut cmd = Command::new("schtasks.exe");
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+        cmd.output().map_err(|e| format!("无法调用 schtasks.exe：{e}"))
+    }
+
+    fn decode_output(bytes: &[u8]) -> String {
+        // 中文 Windows 上 schtasks 的本地化输出通常是 OEM(GBK) 编码；只在输出为有效 UTF-8 时附带原文，
+        // 否则宁可不显示乱码，由上层的退出码与提示说明问题。
+        std::str::from_utf8(bytes).map(|s| s.trim().to_string()).unwrap_or_default()
+    }
+
+    fn task_query() -> Option<String> {
+        let out = schtasks(&["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(decode_output(&out.stdout))
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 当前用户启动项是否存在（直接调用 Win32 注册表 API，不依赖 reg.exe / shell）。
+    fn run_value_exists() -> bool {
+        let subkey = wide(RUN_SUBKEY);
+        let name = wide(RUN_VALUE);
+        let mut key: *mut c_void = null_mut();
+        // SAFETY: 字符串均为以 NUL 结尾的 UTF-16；key 成功打开后由 RegCloseKey 关闭。
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
+                return false;
+            }
+            let mut size: u32 = 0;
+            let rc = RegQueryValueExW(key, name.as_ptr(), null_mut(), null_mut(), null_mut(), &mut size);
+            let _ = RegCloseKey(key);
+            rc == ERROR_SUCCESS
+        }
+    }
+
+    fn run_add(command: &str) -> Result<(), String> {
+        let subkey = wide(RUN_SUBKEY);
+        let name = wide(RUN_VALUE);
+        let data = wide(command);
+        let mut key: *mut c_void = null_mut();
+        // SAFETY: 字符串均以 NUL 结尾；data 长度按字节传入 REG_SZ 所需的 UTF-16LE 字节数。
+        unsafe {
+            let rc = RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+            if rc != ERROR_SUCCESS {
+                return Err(format!("无法打开当前用户 Run 注册表项（错误码 {rc}）"));
+            }
+            let rc = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr() as *const u8, (data.len() * 2) as u32);
+            let _ = RegCloseKey(key);
+            if rc == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("无法写入当前用户启动项（错误码 {rc}）"))
+            }
+        }
+    }
+
+    fn run_remove() -> Result<bool, String> {
+        let subkey = wide(RUN_SUBKEY);
+        let name = wide(RUN_VALUE);
+        let mut key: *mut c_void = null_mut();
+        // SAFETY: 字符串以 NUL 结尾；key 成功打开后关闭。
+        unsafe {
+            let rc = RegOpenKeyExW(HKEY_CURRENT_USER as *mut c_void, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+            if rc != ERROR_SUCCESS {
+                return Ok(false);
+            }
+            let rc = RegDeleteValueW(key, name.as_ptr());
+            let _ = RegCloseKey(key);
+            if rc == ERROR_SUCCESS {
+                Ok(true)
+            } else if rc == ERROR_FILE_NOT_FOUND {
+                Ok(false)
+            } else {
+                Err(format!("无法删除当前用户启动项（错误码 {rc}）"))
+            }
+        }
+    }
+
+    pub fn status() -> AutostartStatus {
+        if let Some(text) = task_query() {
+            let lower = text.to_lowercase();
+            let elevated = lower.contains("highest") || lower.contains("最高");
+            return AutostartStatus {
+                installed: true,
+                mechanism: "Windows 计划任务（登录时触发）".to_string(),
+                detail: if elevated {
+                    "已安装，使用最高权限运行".to_string()
+                } else {
+                    "已安装，使用普通权限运行".to_string()
+                },
+            };
+        }
+        if run_value_exists() {
+            return AutostartStatus {
+                installed: true,
+                mechanism: "Windows 当前用户启动项（HKCU Run）".to_string(),
+                detail: "已安装，普通权限（登录时启动到系统托盘）".to_string(),
+            };
+        }
+        AutostartStatus {
+            installed: false,
+            mechanism: "Windows 登录自启（计划任务 / 当前用户启动项）".to_string(),
+            detail: "未安装".to_string(),
+        }
+    }
+
+    fn strip_verbatim(p: std::path::PathBuf) -> std::path::PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let rest = rest
+                .strip_prefix(r"UNC\")
+                .map(|u| format!(r"\\{u}"))
+                .unwrap_or_else(|| rest.to_string());
+            return std::path::PathBuf::from(rest);
+        }
+        p
+    }
+
+    pub fn install(exe: &Path, config: &Path) -> Result<String, String> {
+        let exe_abs = strip_verbatim(fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf()));
+        let config_abs = strip_verbatim(fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf()));
+        let tr = autostart_command_line(&exe_abs, &config_abs);
+
+        let mut failures: Vec<String> = Vec::new();
+        // 优先：最高权限登录计划任务（OpenRGB 访问 USB RGB 设备通常需要管理员权限）。
+        let out = schtasks(&[
+            "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
+        ])?;
+        if out.status.success() {
+            // 升级为计划任务时移除旧的当前用户 Run 启动项，避免登录时任务与启动项各启动一次。
+            let cleaned = if run_value_exists() { matches!(run_remove(), Ok(true)) } else { false };
+            return Ok(format!(
+                "已安装开机自启：Windows 计划任务（登录时自动启动到系统托盘，最高权限，可正常访问 USB 灯光设备）。{}",
+                if cleaned { "已移除旧的当前用户启动项，避免重复启动。" } else { "" }
+            ));
+        }
+        let detail = format!("{}{}", decode_output(&out.stdout), decode_output(&out.stderr));
+        failures.push(format!(
+            "最高权限计划任务创建失败（退出码 {}）{}",
+            out.status.code().unwrap_or(-1),
+            if detail.is_empty() { String::new() } else { format!("：{detail}") }
+        ));
+
+        // 已经存在登录计划任务（例如旧版本安装的 LIMITED 任务）：不要再用 Run 启动项造成重复启动。
+        if task_query().is_some() {
+            let cleaned = if run_value_exists() { matches!(run_remove(), Ok(true)) } else { false };
+            return Ok(format!(
+                "已存在 Lumen 登录计划任务；保留现有任务，不再添加当前用户启动项。{}若需最高权限，请在管理员终端重新运行 lumen install。",
+                if cleaned { "已移除重复的当前用户启动项。" } else { "" }
+            ));
+        }
+
+        // 普通权限回退：当前用户 Run 启动项，无需管理员权限，登录后静默启动到托盘。
+        match run_add(&tr) {
+            Ok(()) => {
+                return Ok("已安装开机自启：当前用户登录启动项（HKCU Run，普通权限）。登录后 Lumen 会自动驻留系统托盘。\n提示：若 OpenRGB 无法识别 USB 灯光设备，请以管理员身份打开终端重新运行 `lumen install` 升级为最高权限计划任务。".to_string());
+            }
+            Err(e) => failures.push(format!("当前用户启动项写入失败：{e}")),
+        }
+        Err(format!(
+            "创建开机自启失败（{}）。尝试登记的命令：{}。请尝试以管理员身份打开终端后重新执行 lumen install。",
+            failures.join("；"),
+            tr
+        ))
+    }
+
+    pub fn uninstall() -> Result<String, String> {
+        let mut done: Vec<&str> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        if run_value_exists() {
+            match run_remove() {
+                Ok(true) => done.push("已移除当前用户启动项"),
+                Ok(false) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        if task_query().is_some() {
+            match schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]) {
+                Ok(out) if out.status.success() => done.push("已移除登录计划任务"),
+                Ok(out) => errors.push(format!("移除登录计划任务失败（退出码 {}）", out.status.code().unwrap_or(-1))),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(format!("{}。请尝试以管理员身份运行 lumen uninstall。", errors.join("；")));
+        }
+        if done.is_empty() {
+            Ok("开机自启本来就不存在，无需移除。".to_string())
+        } else {
+            Ok(format!("{}。", done.join("，")))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn unit_path() -> Result<PathBuf, String> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| "无法确定 systemd 用户目录（缺少 XDG_CONFIG_HOME 与 HOME）".to_string())?;
+        Ok(base.join("systemd").join("user").join("lumen.service"))
+    }
+
+    fn unit_text(exe: &Path, config: &Path) -> String {
+        format!(
+            "[Unit]\nDescription=Lumen case lighting scheduler\nAfter=graphical-session.target\n\n[Service]\nType=simple\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+            autostart_command_line(exe, config)
+        )
+    }
+
+    fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
+        Command::new("systemctl").args(args).output().map_err(|e| format!("无法调用 systemctl：{e}"))
+    }
+
+    pub fn status() -> AutostartStatus {
+        let installed = unit_path().map(|p| p.is_file()).unwrap_or(false);
+        AutostartStatus {
+            installed,
+            mechanism: "systemd 用户服务（lumen.service）".to_string(),
+            detail: if installed { "unit 文件已存在".to_string() } else { "未安装".to_string() },
+        }
+    }
+
+    pub fn install(exe: &Path, config: &Path) -> Result<String, String> {
+        let unit = unit_path()?;
+        if let Some(parent) = unit.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建 systemd 目录失败：{e}"))?;
+        }
+        fs::write(&unit, unit_text(exe, config)).map_err(|e| format!("写入 {} 失败：{e}", unit.display()))?;
+        let _ = systemctl(&["--user", "daemon-reload"])?;
+        let out = systemctl(&["--user", "enable", "--now", "lumen.service"])?;
+        if !out.status.success() {
+            return Err(format!(
+                "已写入 {}，但 `systemctl --user enable --now lumen.service` 失败；请确认当前用户有 systemd 用户会话后手动执行该命令。",
+                unit.display()
+            ));
+        }
+        Ok(format!("已安装并启动 systemd 用户服务：{}", unit.display()))
+    }
+
+    pub fn uninstall() -> Result<String, String> {
+        let unit = unit_path()?;
+        let _ = Command::new("systemctl").args(["--user", "disable", "--now", "lumen.service"]).output();
+        if unit.is_file() {
+            fs::remove_file(&unit).map_err(|e| format!("删除 {} 失败：{e}", unit.display()))?;
+        }
+        let _ = systemctl(&["--user", "daemon-reload"]);
+        Ok("已停止并移除 systemd 用户服务。".to_string())
+    }
+}
+
+pub fn autostart_status() -> AutostartStatus {
+    imp::status()
+}
+
+pub fn install_autostart(exe: &Path, config: &Path) -> Result<String, String> {
+    imp::install(exe, config)
+}
+
+pub fn uninstall_autostart() -> Result<String, String> {
+    imp::uninstall()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_command_quotes_paths_and_starts_gui_minimized() {
+        let cmd = autostart_command_line(
+            Path::new(r"C:\Program Files\Lumen\lumen.exe"),
+            Path::new(r"C:\Users\Alice\App Data\config.toml"),
+        );
+        assert!(cmd.starts_with(r#""C:\Program Files\Lumen\lumen.exe" --config "#));
+        assert!(cmd.ends_with(" gui --minimized"));
+        assert!(cmd.contains(r#""C:\Users\Alice\App Data\config.toml""#));
+    }
+
+    #[test]
+    fn autostart_status_returns_a_mechanism() {
+        let s = autostart_status();
+        assert!(!s.mechanism.is_empty());
+        assert!(!s.detail.is_empty());
+    }
+}

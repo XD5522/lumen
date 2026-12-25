@@ -1,0 +1,89 @@
+# Lumen 机箱灯光管家 · 示例配置
+#
+# 默认位置（Windows）：%APPDATA%\Lumen\config.toml
+# 本文件是带注释的示例，不会自动生效。推荐复制到默认位置（已有配置请先备份）再编辑；
+# 也可以只读校验/查看：
+#   lumen --config .\config.example.toml schedule list
+# 若用 --config 指向本文件启动 Lumen（原生窗口/托盘），state.json / daemon.log 会写在本文件所在目录。
+# 注意：通过 CLI / 原生桌面界面 / 内部 API 修改配置时会被重写为规范 TOML，手工添加的注释会丢失。
+
+[server]
+# 本地桌面程序的内部 API 端口，只监听 127.0.0.1，供原生界面后台服务与 CLI 使用。不能为 0。
+# 修改端口前建议先执行 lumen stop 退出 Lumen，改完后再启动；运行中热改端口不会迁移监听器，需要重启才生效。
+port = 47821
+
+[backend]
+# "openrgb"：通过 OpenRGB SDK 控制真实设备；"mock"：内置模拟设备（演示，不触碰硬件）。
+kind = "openrgb"
+# OpenRGB SDK Server 地址与端口。manage_server 只托管本机地址（127.0.0.1 / localhost / ::1）。
+host = "127.0.0.1"
+port = 6742
+# 设备名称/厂商白名单：空数组不额外指定设备（是否“全部”取决于 include_kinds 是否也为空）；* 匹配任意字符，? 匹配单个字符，大小写不敏感。
+# 匹配对象是设备名称或「厂商 名称」。例如：include = ["*aura*"] 会额外纳入名称含 aura 的设备。
+# 与 include_kinds 为“或”关系；两者都为空才表示所有设备；命中后仍会被 exclude 排除（单设备 enabled 可最终覆盖）。
+include = []
+# 默认接管的设备类别（中文类别名，由 OpenRGB 设备类型转换而来）。
+# 默认只接管机箱/主板类灯光：主板、机箱、机箱风扇、灯带、电源、散热器；显卡/内存/键盘/鼠标/手柄等默认不接管。
+# 想默认接管全部类别可设为 []（同时保持 include 为空）；但更推荐保留默认，只在桌面界面「设备」页单独打开要接管的设备。
+include_kinds = ["主板", "机箱", "机箱风扇", "灯带", "电源", "散热器"]
+# 设备黑名单，优先级高于 include/include_kinds；匹配对象同样是设备名称或「厂商 名称」。
+# 例如：exclude = ["*内存*", "*键盘*"]。单设备 enabled 可最终覆盖黑名单。
+# 没有 Direct / 逐灯模式的设备应在这里排除（或在设备页取消接管 / enabled=false）。
+exclude = []
+# true：Lumen 在后台自动拉起并守护 OpenRGB Server（仅本机后端；需要已安装 OpenRGB）。
+# 推荐运行 lumen install --openrgb-path "C:\OpenRGB\OpenRGB.exe"，或在原生桌面窗口里选择 OpenRGB.exe；两种方式都会自动设为 true 并写入 executable。
+manage_server = true
+# OpenRGB.exe 的完整路径；由 Lumen 拉起 OpenRGB 时使用。
+# 留空时依次尝试 PATH、Lumen 同目录、OpenRGB 子目录及常见安装位置；填了但不存在则不会回退查找。
+executable = ""
+# 由 Lumen 拉起 OpenRGB 时的参数；留空数组也会回退到以下默认值。
+server_args = ["--server"]
+
+# 单台设备的接管覆盖与独立灯光方案（可选）。桌面界面「设备」页的开关/方案会自动写入这里。
+# 精确匹配设备名（或「厂商 名称」）优先于通配符；可写多条，key 去掉首尾空白后不能重复（忽略大小写），最长 160 字符。
+# color/brightness 即使当前 mode 为 inherit/off 也必须合法（默认 #4FC3F7 / 80）；单设备 enabled 最终覆盖 include/include_kinds/exclude。
+# enabled：true=强制接管，false=强制不接管，省略=沿用上面的类别/白名单规则。
+# mode："inherit"=跟随全局颜色/亮度；"custom"=使用本设备自己的 color 与 brightness；"off"=全局开灯时也保持熄灭（全局关灯仍全部熄灭）。
+# 示例（取消注释即生效；显卡的准确名称以桌面界面或 `lumen devices` 为准）：
+# [[backend.device_settings]]
+# key = "Example GPU Device Name"
+# enabled = true
+# mode = "custom"
+# color = "#FF8800"
+# brightness = 60
+
+[lighting]
+# 全局灯光颜色：#RRGGBB（6 位十六进制，大小写均可）。这是静态单色，所有“跟随全局”的接管设备使用同一颜色；
+# 单台设备可在上面的 [[backend.device_settings]] 或桌面界面里设置自己的颜色与亮度。
+color = "#4FC3F7"
+# 软件亮度：1-100（含）。Lumen 按亮度缩放 RGB 数值；0 不合法，关灯请用定时或 on/off。
+brightness = 80
+
+# 定时规则：每条在所选星期几的本地时间 at 触发一次。
+# name 必须非空、不超过 40 个字符、不含控制字符，且忽略大小写后不重名。
+# action 只能是 "on" 或 "off"；at 是 24 小时制 HH:MM；days 取 mon/tue/wed/thu/fri/sat/sun（至少一天、不能重复）。
+# enabled 可省略，默认 true。
+# 任意时刻的自动状态由「最近一次已经发生的启用规则」决定；没有启用规则时默认点亮。
+# 同一分钟冲突时熄灭优先。
+
+[[schedules]]
+# 默认：每天 23:30 熄灭
+name = "夜间熄灯"
+action = "off"
+at = "23:30"
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+enabled = true
+
+[[schedules]]
+# 默认：每天 07:00 点亮（跨夜由「最近一次触发」自然处理：23:30 熄 → 次日 07:00 亮）
+name = "清晨亮灯"
+action = "on"
+at = "07:00"
+days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+enabled = true
+
+# 工作日 / 周末变体提示（需要时自行改 days 或增加规则）：
+# - 只把两条规则的 days 都改为工作日：周五 23:30 熄灭后，最近一次启用触发仍是周一的 07:00 点亮，
+#   因此周六、周日会保持熄灭，并不是周末自动亮灯。
+# - 想让周末晚点起床：保留每天 23:30 熄灯，把 07:00 亮灯设为工作日，再加一条周末 09:00 亮灯。
+# - 手动 on/off 会进入手动接管，直到下一个定时点到达；到点后以该定时点的动作覆盖并回到自动模式。
