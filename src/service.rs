@@ -24,6 +24,34 @@ pub fn autostart_command_line(exe: &Path, config: &Path) -> String {
     format!("\"{}\" --config \"{}\" gui --minimized", exe.display(), config.display())
 }
 
+/// 调整 Windows 计划任务 XML：取消默认 72 小时运行上限，失败时自动重启，并避免电池状态导致任务被停止。
+/// 任务计划程序用 `schtasks /Create` 默认会写入 `<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>`，
+/// 连续运行三天后会把 Lumen 直接终止（且 OpenRGB 子进程可能残留），因此安装后必须改写任务 XML。
+#[allow(dead_code)]
+fn patch_task_xml(xml: &str) -> String {
+    let mut out = xml.to_string();
+    let limit_open = "<ExecutionTimeLimit>";
+    let limit_close = "</ExecutionTimeLimit>";
+    let limit_tag = "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>";
+    if let Some(start) = out.find(limit_open) {
+        if let Some(rel_end) = out[start..].find(limit_close) {
+            let end = start + rel_end + limit_close.len();
+            out.replace_range(start..end, limit_tag);
+        }
+    } else if let Some(pos) = out.rfind("</Settings>") {
+        out.insert_str(pos, limit_tag);
+    }
+    if !out.contains("<RestartOnFailure>") {
+        if let Some(pos) = out.rfind("</Settings>") {
+            out.insert_str(pos, "<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>");
+        }
+    }
+    // 普通电池策略不应把常驻灯光守护停掉（台式机不受影响；笔记本/带 UPS 的设备也保持一致行为）。
+    out = out.replace("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>", "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>");
+    out = out.replace("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>", "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
+    out
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -199,10 +227,14 @@ mod imp {
             "/Create", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
         ])?;
         if out.status.success() {
+            // 刚创建的 ONLOGON 任务默认带 72 小时 ExecutionTimeLimit；导出 XML 改写后重新注册，避免三天后被杀。
+            if let Err(err) = apply_task_limits() {
+                return Err(format!("已创建登录计划任务，但设置“无运行时长限制/失败自动重启”失败：{err}。请在管理员终端重新运行 lumen install。"));
+            }
             // 升级为计划任务时移除旧的当前用户 Run 启动项，避免登录时任务与启动项各启动一次。
             let cleaned = if run_value_exists() { matches!(run_remove(), Ok(true)) } else { false };
             return Ok(format!(
-                "已安装开机自启：Windows 计划任务（登录时自动启动到系统托盘，最高权限，可正常访问 USB 灯光设备）。{}",
+                "已安装开机自启：Windows 计划任务（登录时自动启动到系统托盘，最高权限，可正常访问 USB 灯光设备；无运行时长限制，失败自动重启）。{}",
                 if cleaned { "已移除旧的当前用户启动项，避免重复启动。" } else { "" }
             ));
         }
@@ -234,6 +266,41 @@ mod imp {
             failures.join("；"),
             tr
         ))
+    }
+
+    /// 导出当前 Lumen 计划任务 XML，取消 72 小时运行上限并加入失败重启后重新注册。
+    fn apply_task_limits() -> Result<(), String> {
+        let out = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"])?;
+        if !out.status.success() {
+            return Err(format!("读取计划任务 XML 失败（退出码 {}）", out.status.code().unwrap_or(-1)));
+        }
+        let xml = decode_output(&out.stdout);
+        if xml.trim().is_empty() {
+            return Err("计划任务 XML 为空".to_string());
+        }
+        let patched = patch_task_xml(&xml)
+            .replace("encoding=\"UTF-8\"", "encoding=\"UTF-16\"")
+            .replace("encoding='UTF-8'", "encoding='UTF-16'");
+        if !patched.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") || !patched.contains("<RestartOnFailure>") {
+            return Err("任务 XML 中未找到可修改的 Settings 节点".to_string());
+        }
+        // schtasks /Create /XML 需要 UTF-16LE（带 BOM）的任务定义。
+        let path = std::env::temp_dir().join(format!("lumen-task-{}.xml", std::process::id()));
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for unit in patched.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, &bytes).map_err(|e| format!("写入临时任务 XML 失败：{e}"))?;
+        let path_text = path.to_string_lossy().to_string();
+        let result = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &path_text, "/F"]);
+        let _ = fs::remove_file(&path);
+        let out = result?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let detail = format!("{}{}", decode_output(&out.stdout), decode_output(&out.stderr));
+            Err(format!("重新注册计划任务失败（退出码 {}）{}", out.status.code().unwrap_or(-1), if detail.is_empty() { String::new() } else { format!("：{detail}") }))
+        }
     }
 
     pub fn uninstall() -> Result<String, String> {
@@ -361,5 +428,26 @@ mod tests {
         let s = autostart_status();
         assert!(!s.mechanism.is_empty());
         assert!(!s.detail.is_empty());
+    }
+
+    #[test]
+    fn task_xml_removes_72h_limit_and_adds_restart_on_failure() {
+        let xml = r#"<Task><Settings><ExecutionTimeLimit>PT72H</ExecutionTimeLimit><StopIfGoingOnBatteries>true</StopIfGoingOnBatteries><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries></Settings></Task>"#;
+        let patched = patch_task_xml(xml);
+        assert!(patched.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"), "{patched}");
+        assert!(!patched.contains("PT72H"));
+        assert_eq!(patched.matches("<RestartOnFailure>").count(), 1, "{patched}");
+        assert!(patched.contains("<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>"));
+        assert!(patched.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(patched.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        // 幂等：已改写过的 XML 再处理一次不会重复插入重启节点。
+        assert_eq!(patch_task_xml(&patched), patched);
+    }
+
+    #[test]
+    fn task_xml_inserts_settings_when_execution_limit_is_missing() {
+        let xml = r#"<Task><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings></Task>"#;
+        let patched = patch_task_xml(xml);
+        assert!(patched.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>"));
     }
 }
