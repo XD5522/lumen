@@ -114,6 +114,12 @@ struct Snapshot {
     devices: Vec<DeviceSnap>,
     logs: Vec<LogSnap>,
     paths: PathsSnap,
+    /// 是否隐藏系统托盘图标（来自 config [ui] hide_tray_icon；仅影响托盘图标显示，不影响后台运行）。
+    #[serde(default)]
+    hide_tray_icon: bool,
+    /// 是否已启用开始菜单快捷方式（来自 config [ui] start_menu_shortcut；热重载/CLI 变更后随快照自动同步开关）。
+    #[serde(default)]
+    start_menu_shortcut: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -798,19 +804,19 @@ fn create_tray() -> Result<TrayIcon, String> {
         .map_err(|e| format!("创建托盘图标失败：{e}"))
 }
 
-fn worker_show(ctx: &egui::Context, hwnd_cache: &Mutex<Option<isize>>, visible: &AtomicBool) {
+fn worker_show(ctx: &egui::Context, hwnd_cache: &Mutex<Option<isize>>, visible: &AtomicBool, restore_request: &AtomicBool) {
     visible.store(true, Ordering::SeqCst);
-    // 先从缓存取窗口句柄（首帧由 UI 线程写入）。不能在窗口最小化时从工作线程调用 find_window：
-    // 它会对本进程窗口调用 GetWindowTextW，UI 线程最小化期间可能不应答而让工作线程卡住。
-    let cached = *hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
-    // 1) 先用 Win32 立即还原/显示并置前：任务栏/Timer 最小化后由原生消息唤醒 UI 线程。
+    // Windows：只做原生 SW_RESTORE/SW_SHOW/SetForegroundWindow，然后唤醒 UI 线程；
+    // 不由工作线程调用 ctx.send_viewport_cmd（隐藏/最小化状态下可能阻塞，导致后续关闭请求没人处理）。
+    // restore_request 让 UI 线程在下一帧 update 里同步 winit/egui 的可见与焦点状态。
     #[cfg(target_os = "windows")]
-    if let Some(h) = cached {
-        win32::show_and_focus(h);
+    {
+        let cached = *hwnd_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = cached {
+            win32::show_and_focus(h);
+        }
     }
-    // 2) 通知 eframe 同步可见/焦点状态并重绘。最小化期间不轮到工作线程做阻塞式窗口枚举。
-    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(ViewportCommand::Focus);
+    restore_request.store(true, Ordering::SeqCst);
     ctx.request_repaint();
 }
 
@@ -843,6 +849,7 @@ fn spawn_tray_worker(
     visible: Arc<AtomicBool>,
     hide_request: Arc<AtomicBool>,
     hwnd_cache: Arc<Mutex<Option<isize>>>,
+    restore_request: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let spawned = std::thread::Builder::new().name("lumen-tray-worker".into()).spawn(move || {
         let started = Instant::now();
@@ -932,11 +939,11 @@ fn spawn_tray_worker(
                 }
             };
             if !visible.load(Ordering::SeqCst) || minimized {
-                worker_show(&ctx, &hwnd_cache, &visible);
+                worker_show(&ctx, &hwnd_cache, &visible, &restore_request);
             }
             worker_close(&ctx, &hwnd_cache);
         } else if need_show {
-            worker_show(&ctx, &hwnd_cache, &visible);
+            worker_show(&ctx, &hwnd_cache, &visible, &restore_request);
         }
         std::thread::sleep(Duration::from_millis(60));
         }
@@ -2079,7 +2086,7 @@ impl Page {
             Page::Schedule => "按星期与时间自动点亮或熄灭灯光，到点自动生效",
             Page::Devices => "管理后端连接，逐台接管设备并设置独立灯光方案",
             Page::Logs => "最近的控制、定时与同步记录（最新在上）",
-            Page::Settings => "开机自启、运行环境与版本信息",
+            Page::Settings => "开机自启、托盘与后台、运行环境与版本信息",
         }
     }
     fn nav_label(self) -> &'static str {
@@ -2105,7 +2112,12 @@ struct LumenApp {
     core: Arc<Mutex<Core>>,
     signals: GuiSignals,
     port: u16,
+    /// 当前托盘图标；None 可能是「主动隐藏」或「系统托盘不可用」，需结合 tray_supported 判断。
     tray: Option<TrayIcon>,
+    /// 系统托盘功能是否可用（create_tray 是否成功；与当前是否显示托盘图标无关）。
+    tray_supported: bool,
+    /// 当前托盘图标显隐是否已按快照中的 hide_tray_icon 应用（避免每帧重复创建/丢弃）。
+    hide_tray_applied: bool,
     worker: Option<JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
@@ -2115,6 +2127,8 @@ struct LumenApp {
     hide_request: Arc<AtomicBool>,
     /// 首帧在 UI 线程获取并缓存的原生窗口句柄；托盘工作线程恢复/退出时直接复用，避免跨线程枚举窗口。
     hwnd_cache: Arc<Mutex<Option<isize>>>,
+    /// 托盘工作线程完成原生恢复后置位，由 UI 线程在 update 里发送 ViewportCommand 同步 winit/egui 可见与焦点状态。
+    restore_request: Arc<AtomicBool>,
     egui_ctx: egui::Context,
     task_tx: Sender<Result<String, String>>,
     task_rx: Receiver<Result<String, String>>,
@@ -2171,10 +2185,20 @@ impl LumenApp {
             Err(err) => (Snapshot::default(), false, Some(err)),
         };
 
+        // 先尝试创建托盘图标以判断系统托盘是否可用；即使配置要求隐藏图标，也保留 TrayIcon 对象，
+        // 只是调用 tray-icon 的 set_visible(false) 从通知区域移除（之后 set_visible(true) 即可恢复，无需销毁重建）。
         let (tray, tray_error) = match create_tray() {
             Ok(tray) => (Some(tray), None),
             Err(err) => (None, Some(err)),
         };
+        let tray_supported = tray.is_some();
+        // 配置要求隐藏托盘图标（且托盘可用）：创建后立即隐藏，不显示图标，也不报“托盘不可用”。
+        let hide_tray_applied = tray_supported && snapshot.hide_tray_icon;
+        if hide_tray_applied {
+            if let Some(t) = tray.as_ref() {
+                let _ = t.set_visible(false);
+            }
+        }
         if let Some(err) = &tray_error {
             let msg = format!("系统托盘不可用（{err}）。窗口会正常显示，关闭窗口将直接退出 Lumen。");
             global_error = Some(match global_error {
@@ -2186,10 +2210,12 @@ impl LumenApp {
         let shutdown = Arc::new(AtomicBool::new(false));
         let quit_flag = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(false));
-        // 只有「以最小化启动且托盘可用」时窗口初始才是隐藏的；托盘不可用必须显示窗口。
-        let visible_flag = Arc::new(AtomicBool::new(!minimized || tray.is_none()));
+        // 只有「以最小化启动且托盘功能可用」时窗口初始才是隐藏的；托盘不可用必须显示窗口。
+        // 注意：托盘图标被配置隐藏（hide_tray_icon=true）时仍算托盘可用，--minimized 启动依旧安静驻留后台。
+        let visible_flag = Arc::new(AtomicBool::new(!minimized || !tray_supported));
         let hide_request = Arc::new(AtomicBool::new(false));
         let hwnd_cache = Arc::new(Mutex::new(None::<isize>));
+        let restore_request = Arc::new(AtomicBool::new(false));
         let busy = Arc::new(AtomicBool::new(false));
         let (task_tx, task_rx) = mpsc::channel::<Result<String, String>>();
         let worker = spawn_tray_worker(
@@ -2202,6 +2228,7 @@ impl LumenApp {
             visible_flag.clone(),
             hide_request.clone(),
             hwnd_cache.clone(),
+            restore_request.clone(),
         );
 
         let color_input = if snapshot.color.is_empty() { "#005FB8".to_string() } else { snapshot.color.clone() };
@@ -2213,6 +2240,8 @@ impl LumenApp {
             signals,
             port,
             tray,
+            tray_supported,
+            hide_tray_applied,
             worker,
             shutdown,
             quit_flag,
@@ -2220,6 +2249,7 @@ impl LumenApp {
             visible_flag,
             hide_request,
             hwnd_cache,
+            restore_request,
             egui_ctx: cc.egui_ctx.clone(),
             task_tx,
             task_rx,
@@ -2270,6 +2300,10 @@ impl LumenApp {
 
     /// 处理关闭按钮、托盘/API 的显示与退出请求。
     fn handle_window_events(&mut self, ctx: &egui::Context) {
+        // 托盘工作线程已用原生 ShowWindow 还原窗口；这里由 UI 线程同步 winit/egui 视口状态并唤醒重绘。
+        if self.restore_request.swap(false, Ordering::SeqCst) {
+            self.show_window(ctx);
+        }
         if self.signals.take_show() {
             self.show_window(ctx);
         }
@@ -2278,8 +2312,9 @@ impl LumenApp {
         }
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
-            if self.quitting || self.tray.is_none() {
-                // 真正退出（或没有托盘可用，不能让窗口变成看不见的僵尸进程）：不发送 CancelClose，允许关闭。
+            if self.quitting || !self.tray_supported {
+                // 真正退出（或系统托盘功能不可用，不能让窗口变成看不见的僵尸进程）：不发送 CancelClose，允许关闭。
+                // 注意：托盘图标被用户主动隐藏（tray_supported=true 但 tray=None）时仍走下面的收后台分支，点 X 不退出。
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
@@ -2315,6 +2350,40 @@ impl LumenApp {
             }
         }
         self.last_refresh = Instant::now();
+        // 快照刷新后同步托盘图标显隐（覆盖：设置页开关、配置文件热重载、启动后首次同步等）
+        self.sync_tray_visibility();
+    }
+
+    /// 让托盘图标的显示/隐藏与快照中的 hide_tray_icon 一致：只在状态变化时动作一次。
+    /// 使用 tray-icon 自带的 `TrayIcon::set_visible(false/true)` 向托盘图标窗口发送 WM_USER_HIDE/SHOW_TRAYICON：
+    /// 只移除/恢复通知区图标，不销毁 TrayIcon、不影响托盘工作线程、全局 MenuEvent/TrayIconEvent receiver 与后台 Core。
+    /// 相比 drop 后重建：不会触发 tray-icon Drop 的 NIM_DELETE 报错，也不会丢失托盘图标对象；主动隐藏时程序照常后台运行。
+    fn sync_tray_visibility(&mut self) {
+        if !self.tray_supported {
+            return;
+        }
+        let want_hide = self.snapshot.hide_tray_icon;
+        if want_hide == self.hide_tray_applied {
+            return;
+        }
+        let result = match self.tray.as_ref() {
+            Some(tray) => tray.set_visible(!want_hide),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.hide_tray_applied = want_hide;
+                if !want_hide {
+                    self.notice = Some(("已恢复显示系统托盘图标。".to_string(), Instant::now()));
+                }
+            }
+            Err(err) => {
+                self.hide_tray_applied = want_hide;
+                self.global_error = Some(format!(
+                    "切换托盘图标显示失败：{err}。Lumen 仍在后台运行；可再次切换「隐藏系统托盘图标」重试。"
+                ));
+            }
+        }
     }
 
     /// 同步执行一次 Core 操作（短操作）。成功后立即刷新快照；失败返回错误文本由调用方决定显示位置。
@@ -4412,6 +4481,166 @@ impl LumenApp {
             }
         });
 
+        // ---------------- 托盘与后台 ----------------
+        card(ui, pal, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("托盘与后台").font(bold_font(15.5)).color(pal.text)));
+                ui.add_space(4.0);
+                if !self.tray_supported {
+                    badge(ui, pal, "托盘不可用", pal.text_secondary, pal.subtle);
+                } else if snap.hide_tray_icon {
+                    badge(ui, pal, "托盘图标已隐藏", pal.warning, pal.warning_bg);
+                } else {
+                    badge(ui, pal, "托盘图标显示中", pal.success, pal.success_bg);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // 主开关：隐藏系统托盘图标（绑定 snap.hide_tray_icon；busy 时禁用）
+                    if toggle_switch(ui, pal, snap.hide_tray_icon, !busy).clicked() {
+                        let target = !snap.hide_tray_icon;
+                        match self.core_try(move |core| core.set_hide_tray_icon_at(target, Local::now())) {
+                            Ok(()) => {
+                                self.global_error = None;
+                                self.notice = Some((
+                                    if target {
+                                        "已隐藏系统托盘图标，Lumen 继续在后台运行；需要时运行 lumen open 或再次打开 Lumen 可显示窗口。".to_string()
+                                    } else {
+                                        "已恢复显示系统托盘图标。".to_string()
+                                    },
+                                    Instant::now(),
+                                ));
+                            }
+                            Err(err) => self.global_error = Some(format!("切换托盘图标显示失败：{err}")),
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new("隐藏系统托盘图标").font(body_font(13.2)).color(pal.text)));
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "开启后，Lumen 的托盘图标会从任务栏右下角的通知区域（Windows 11 的 ^ 隐藏图标面板）移除，但程序仍继续在后台运行，定时开关灯与灯光守护不受影响。",
+                    )
+                    .font(body_font(12.8))
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "隐藏图标后，点窗口右上角的 X 仍会把窗口收进后台而不退出；想重新显示界面，可运行「lumen open」或再次打开 Lumen（会唤出已有窗口）。要彻底退出，请运行「lumen stop」，或先关闭本开关恢复托盘图标，再从托盘菜单选择「退出」。该开关会保存到配置文件，重启后保持。",
+                    )
+                    .font(body_font(12.5))
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            divider(ui, pal);
+            ui.add_space(2.0);
+            let state_text = if !self.tray_supported {
+                "托盘功能不可用（关闭窗口将直接退出 Lumen）"
+            } else if snap.hide_tray_icon {
+                "托盘图标已隐藏 · 程序继续在后台运行，定时与灯光守护正常"
+            } else {
+                "托盘图标显示中 · 左键单击唤出窗口，右键打开菜单"
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("当前状态").font(body_font(12.5)).color(pal.text_secondary)));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.add(egui::Label::new(RichText::new(state_text).font(body_font(12.5)).color(pal.text)).wrap());
+                });
+            });
+            if !self.tray_supported && snap.hide_tray_icon {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("注意：当前系统托盘功能不可用，此开关不会改变程序行为；关闭窗口仍会直接退出 Lumen。")
+                            .font(body_font(11.8))
+                            .color(pal.text_tertiary),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+
+        // ---------------- 开始菜单 ----------------
+        card(ui, pal, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("开始菜单").font(bold_font(15.5)).color(pal.text)));
+                ui.add_space(4.0);
+                if snap.start_menu_shortcut {
+                    badge(ui, pal, "快捷方式已启用", pal.success, pal.success_bg);
+                } else {
+                    badge(ui, pal, "未启用", pal.text_secondary, pal.subtle);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // 主开关：在开始菜单显示 Lumen（绑定 snap.start_menu_shortcut；busy 时禁用）
+                    if toggle_switch(ui, pal, snap.start_menu_shortcut, !busy).clicked() {
+                        let target = !snap.start_menu_shortcut;
+                        match std::env::current_exe() {
+                            Ok(exe) => {
+                                let label = if target { "正在创建开始菜单快捷方式…" } else { "正在移除开始菜单快捷方式…" };
+                                // 创建/移除快捷方式会调用 PowerShell，约需半秒到一秒：放后台线程不卡 UI；
+                                // 完成后 poll_task 统一提示成功/失败并 refresh_snapshot，开关随快照自动更新。
+                                self.spawn_task(label, move |core| {
+                                    core.set_start_menu_shortcut_at(target, &exe, Local::now()).map(|_| {
+                                        if target {
+                                            "已创建开始菜单快捷方式，可在开始菜单搜索 Lumen。".to_string()
+                                        } else {
+                                            "已从开始菜单移除 Lumen 快捷方式。".to_string()
+                                        }
+                                    })
+                                });
+                            }
+                            Err(err) => {
+                                self.global_error =
+                                    Some(format!("无法获取当前 Lumen 程序路径，暂不能创建开始菜单快捷方式：{err}"));
+                            }
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(RichText::new("在开始菜单显示 Lumen").font(body_font(13.2)).color(pal.text)));
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "开启后会在 Windows 开始菜单的程序目录创建带 Lumen 应用图标的快捷方式，之后可以在开始菜单直接搜索「Lumen」并打开桌面窗口；关闭会移除该快捷方式。",
+                    )
+                    .font(body_font(12.8))
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "该开关只影响开始菜单入口，不会影响托盘图标、后台运行、定时开关灯与灯光守护；设置会保存到配置文件，热重载或重启后保持同步。",
+                    )
+                    .font(body_font(12.5))
+                    .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            divider(ui, pal);
+            ui.add_space(2.0);
+            let state_text = if snap.start_menu_shortcut {
+                "已创建开始菜单快捷方式 · 可在开始菜单搜索 Lumen 打开窗口"
+            } else {
+                "未创建开始菜单快捷方式"
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new("当前状态").font(body_font(12.5)).color(pal.text_secondary)));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.add(egui::Label::new(RichText::new(state_text).font(body_font(12.5)).color(pal.text)).wrap());
+                });
+            });
+        });
+
         // ---------------- 运行环境 ----------------
         card(ui, pal, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -4486,8 +4715,9 @@ impl eframe::App for LumenApp {
         if self.first_frame {
             self.first_frame = false;
             if self.start_minimized {
-                // 若托盘/API 已在首帧前请求显示（visible_flag 已为 true），不要再次隐藏
-                if self.tray.is_some() && !self.visible_flag.load(Ordering::SeqCst) {
+                // 若托盘/API 已在首帧前请求显示（visible_flag 已为 true），不要再次隐藏。
+                // 用 tray_supported（而非 tray.is_some()）：托盘图标被配置隐藏时，--minimized 启动仍安静驻留后台。
+                if self.tray_supported && !self.visible_flag.load(Ordering::SeqCst) {
                     self.hide_request.store(true, Ordering::SeqCst);
                     #[cfg(not(target_os = "windows"))]
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -4579,9 +4809,10 @@ impl eframe::App for LumenApp {
         if self.page != Page::Devices {
             self.confirm_mock = false;
         }
-        // 最小化到任务栏/托盘时暂停定时重绘（CPU 空闲）；从任务栏或托盘恢复时窗口事件会唤醒重绘。
-        let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if self.visible_flag.load(Ordering::SeqCst) && !minimized_now {
+        // 托盘隐藏/收后台时 visible_flag=false，停止定时重绘（CPU 空闲）；
+        // 只要窗口被唤出（visible_flag=true）就保持轻量刷新，不再依赖 egui 的 minimized 状态，
+        // 避免从托盘原生恢复后 UI 线程误以为仍最小化而停止处理关闭/设置信号。
+        if self.visible_flag.load(Ordering::SeqCst) {
             let busy_now = self.busy.load(Ordering::SeqCst);
             ctx.request_repaint_after(Duration::from_millis(if busy_now { 80 } else { 250 }));
         }

@@ -280,6 +280,22 @@ impl LightingConfig {
     }
 }
 
+/// 界面/托盘偏好设置（不影响灯光调度）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UiConfig {
+    /// 隐藏系统托盘图标（任务栏通知区/^ 隐藏图标面板）。隐藏后程序仍在后台运行，可通过 `lumen open` 或重新启动显示窗口。
+    pub hide_tray_icon: bool,
+    /// 是否在 Windows 开始菜单的程序目录中保留 Lumen 快捷方式（可被开始菜单搜索到）。
+    pub start_menu_shortcut: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { hide_tray_icon: false, start_menu_shortcut: false }
+    }
+}
+
 /// 顶层配置。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -288,6 +304,7 @@ pub struct Config {
     pub backend: BackendConfig,
     pub lighting: LightingConfig,
     pub schedules: Vec<Schedule>,
+    pub ui: UiConfig,
 }
 
 impl Default for Config {
@@ -297,6 +314,7 @@ impl Default for Config {
             backend: BackendConfig::default(),
             lighting: LightingConfig::default(),
             schedules: default_schedules(),
+            ui: UiConfig::default(),
         }
     }
 }

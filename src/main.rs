@@ -100,6 +100,12 @@ enum Commands {
         #[command(subcommand)]
         action: ScheduleActions,
     },
+    /// 管理开始菜单快捷方式：on / off / status
+    StartMenu {
+        /// on（创建并启用）、off（移除并关闭）、status（查看状态）
+        #[arg(value_parser = ["on", "off", "status"])]
+        action: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -179,6 +185,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Color { value } => cmd_color(&paths, &value),
         Commands::Devices => cmd_devices(&paths),
         Commands::Schedule { action } => cmd_schedule(&paths, action),
+        Commands::StartMenu { action } => cmd_start_menu(&paths, &action),
     }
 }
 
@@ -895,6 +902,31 @@ fn cmd_devices(paths: &Paths) -> Result<()> {
 }
 
 // ---------- 定时规则 CLI ----------
+
+fn cmd_start_menu(paths: &Paths, action: &str) -> Result<()> {
+    if action == "status" {
+        let installed = lumen::service::start_menu_shortcut_installed();
+        let enabled = Config::load(&paths.config).map(|c| c.ui.start_menu_shortcut).unwrap_or(false);
+        println!(
+            "开始菜单快捷方式：{}；配置开关：{}",
+            if installed { "已创建" } else { "未创建" },
+            if enabled { "开启" } else { "关闭" }
+        );
+        return Ok(());
+    }
+    let enabled = action == "on";
+    let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
+    let msg = service::set_start_menu_shortcut(enabled, &exe, &paths.config).map_err(|e| anyhow!(e))?;
+    println!("{msg}");
+    if paths.config.is_file() {
+        let mut cfg = Config::load(&paths.config).map_err(|e| anyhow!(e.to_string()))?;
+        if cfg.ui.start_menu_shortcut != enabled {
+            cfg.ui.start_menu_shortcut = enabled;
+            cfg.save(&paths.config).map_err(|e| anyhow!(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
 
 fn cmd_schedule(paths: &Paths, action: ScheduleActions) -> Result<()> {
     // 配置可能暂时被改坏，或 server.port 热改后尚未重启；只要旧守护进程还活着就用它的实际端口，

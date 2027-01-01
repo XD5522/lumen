@@ -335,6 +335,48 @@ impl Core {
         Ok(())
     }
 
+    /// 是否在系统托盘通知区隐藏 Lumen 图标（隐藏后仅影响图标显示，灯光调度与后台守护继续运行）。
+    pub fn hide_tray_icon(&self) -> bool {
+        self.config.ui.hide_tray_icon
+    }
+
+    /// 设置是否隐藏系统托盘图标并立即持久化到配置；只影响界面托盘显示，不触发灯光重写。
+    pub fn set_hide_tray_icon_at(&mut self, hide: bool, now: DateTime<Local>) -> Result<(), String> {
+        if self.config.ui.hide_tray_icon == hide {
+            return Ok(());
+        }
+        let mut cfg = self.config.clone();
+        cfg.ui.hide_tray_icon = hide;
+        self.commit_config(cfg, now, "托盘图标设置", false)?;
+        self.log(if hide {
+            "已隐藏系统托盘图标（程序继续在后台运行；可用 `lumen open` 或重新启动 Lumen 显示窗口）"
+        } else {
+            "已恢复显示系统托盘图标"
+        });
+        Ok(())
+    }
+
+    /// 是否配置为在开始菜单显示 Lumen 快捷方式。
+    pub fn start_menu_shortcut(&self) -> bool {
+        self.config.ui.start_menu_shortcut
+    }
+
+    /// 创建/移除开始菜单快捷方式并持久化开关。exe 为当前运行的 Lumen 可执行文件路径（由 GUI/CLI 传入）。
+    pub fn set_start_menu_shortcut_at(&mut self, enabled: bool, exe: &std::path::Path, now: DateTime<Local>) -> Result<(), String> {
+        crate::service::set_start_menu_shortcut(enabled, exe, &self.paths.config)?;
+        if self.config.ui.start_menu_shortcut != enabled {
+            let mut cfg = self.config.clone();
+            cfg.ui.start_menu_shortcut = enabled;
+            self.commit_config(cfg, now, "开始菜单快捷方式", false)?;
+        }
+        self.log(if enabled {
+            "已创建开始菜单快捷方式（可在开始菜单搜索 Lumen）"
+        } else {
+            "已从开始菜单移除 Lumen 快捷方式"
+        });
+        Ok(())
+    }
+
     // ---------- 单设备接管与独立灯光方案 ----------
 
     /// 在界面里单独接管/取消接管某台设备（按设备名精确保存覆盖；优先级高于默认类别与 include/exclude）。
@@ -600,6 +642,8 @@ impl Core {
             "mode": mode,
             "override": override_value,
             "auto_on": auto_on,
+            "hide_tray_icon": self.config.ui.hide_tray_icon,
+            "start_menu_shortcut": self.config.ui.start_menu_shortcut,
             "current_event": current,
             "next_event": next,
             "schedules": schedules,
@@ -1155,6 +1199,26 @@ mod tests {
         core.logs.clear();
         core.reconcile_at(at("2026-12-25 22:00"), true, true);
         (dir, core)
+    }
+
+    #[test]
+    fn hide_tray_icon_setting_persists_and_does_not_change_lighting() {
+        let (_dir, mut core) = setup();
+        let lights_before = core.persisted.lights_on;
+        assert!(!core.hide_tray_icon());
+        assert_eq!(core.status_json(at("2026-12-25 22:00"))["hide_tray_icon"], false);
+        core.set_hide_tray_icon_at(true, at("2026-12-25 22:01")).unwrap();
+        assert!(core.hide_tray_icon());
+        assert_eq!(core.status_json(at("2026-12-25 22:01"))["hide_tray_icon"], true);
+        let reloaded = crate::config::Config::load(&core.paths.config).unwrap();
+        assert!(reloaded.ui.hide_tray_icon);
+        assert_eq!(core.persisted.lights_on, lights_before);
+        assert!(core.logs.iter().any(|l| l.message.contains("已隐藏系统托盘图标")));
+        core.set_hide_tray_icon_at(false, at("2026-12-25 22:02")).unwrap();
+        assert!(!core.hide_tray_icon());
+        let reloaded = crate::config::Config::load(&core.paths.config).unwrap();
+        assert!(!reloaded.ui.hide_tray_icon);
+        assert!(core.logs.iter().any(|l| l.message.contains("已恢复显示系统托盘图标")));
     }
 
     #[test]

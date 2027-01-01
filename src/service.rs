@@ -9,6 +9,9 @@ use std::path::Path;
 pub const TASK_NAME: &str = "Lumen Lighting Daemon";
 /// Windows 当前用户启动项（注册表 Run）的值名。
 pub const RUN_VALUE: &str = "Lumen";
+/// 内置应用图标（开始菜单快捷方式使用）。
+#[cfg(windows)]
+const START_MENU_ICON: &[u8] = include_bytes!("../assets/lumen.ico");
 
 /// 返回自启是否已安装及说明。
 #[derive(Clone, Debug)]
@@ -330,6 +333,91 @@ mod imp {
             Ok(format!("{}。", done.join("，")))
         }
     }
+
+    /// 当前用户开始菜单程序目录中的 Lumen 快捷方式路径。
+    fn start_menu_shortcut_path() -> Result<std::path::PathBuf, String> {
+        let appdata = std::env::var_os("APPDATA").ok_or_else(|| "无法获取 APPDATA，不能定位开始菜单目录".to_string())?;
+        Ok(std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Lumen.lnk"))
+    }
+
+    fn ps_quote(text: &str) -> String {
+        text.replace('\'', "''")
+    }
+
+    /// 在内置的 Lumen 应用图标写到配置目录，供开始菜单快捷方式引用。
+    fn write_shortcut_icon(config: &Path) -> Result<std::path::PathBuf, String> {
+        let dir = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let icon = dir.join("lumen.ico");
+        if fs::read(&icon).ok().as_deref() != Some(START_MENU_ICON) {
+            fs::write(&icon, START_MENU_ICON).map_err(|e| format!("写入开始菜单图标失败（{}）：{e}", icon.display()))?;
+        }
+        Ok(icon)
+    }
+
+    /// 在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Lumen.lnk` 创建快捷方式（可在开始菜单搜索到）。
+    pub fn install_start_menu_shortcut(exe: &Path, config: &Path) -> Result<String, String> {
+        let exe_abs = strip_verbatim(fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf()));
+        let config_abs = strip_verbatim(fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf()));
+        let work = exe_abs.parent().map(Path::to_path_buf).unwrap_or_default();
+        let lnk = start_menu_shortcut_path()?;
+        if let Some(parent) = lnk.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建开始菜单目录失败：{e}"))?;
+        }
+        let icon = write_shortcut_icon(&config_abs)?;
+        let args = format!("--config \"{}\" gui", config_abs.display());
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\n$ws = New-Object -ComObject WScript.Shell\r\n$sc = $ws.CreateShortcut('{}')\r\n$sc.TargetPath = '{}'\r\n$sc.Arguments = '{}'\r\n$sc.WorkingDirectory = '{}'\r\n$sc.IconLocation = '{},0'\r\n$sc.Description = 'Lumen 机箱灯光管家'\r\n$sc.Save()\r\n",
+            ps_quote(&lnk.to_string_lossy()),
+            ps_quote(&exe_abs.to_string_lossy()),
+            ps_quote(&args),
+            ps_quote(&work.to_string_lossy()),
+            ps_quote(&icon.to_string_lossy()),
+        );
+        let temp = std::env::temp_dir().join(format!("lumen-shortcut-{}.ps1", std::process::id()));
+        let mut bytes = vec![0xEFu8, 0xBBu8, 0xBFu8];
+        bytes.extend_from_slice(script.as_bytes());
+        fs::write(&temp, &bytes).map_err(|e| format!("写入快捷方式创建脚本失败：{e}"))?;
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&temp)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = fs::remove_file(&temp);
+        let out = out.map_err(|e| format!("无法调用 powershell.exe 创建开始菜单快捷方式：{e}"))?;
+        if !out.status.success() || !lnk.is_file() {
+            let detail = format!("{}{}", decode_output(&out.stdout), decode_output(&out.stderr));
+            return Err(format!("创建开始菜单快捷方式失败（退出码 {}）{}", out.status.code().unwrap_or(-1), if detail.is_empty() { String::new() } else { format!("：{detail}") }));
+        }
+        Ok(format!("已创建开始菜单快捷方式：{}（可在开始菜单搜索 Lumen）。", lnk.display()))
+    }
+
+    /// 移除当前用户的 Lumen 开始菜单快捷方式。
+    pub fn remove_start_menu_shortcut() -> Result<String, String> {
+        let lnk = start_menu_shortcut_path()?;
+        if lnk.is_file() {
+            fs::remove_file(&lnk).map_err(|e| format!("删除开始菜单快捷方式失败（{}）：{e}", lnk.display()))?;
+            Ok("已从开始菜单移除 Lumen 快捷方式。".to_string())
+        } else {
+            Ok("开始菜单中本来就没有 Lumen 快捷方式。".to_string())
+        }
+    }
+
+    pub fn set_start_menu_shortcut(enabled: bool, exe: &Path, config: &Path) -> Result<String, String> {
+        if enabled {
+            install_start_menu_shortcut(exe, config)
+        } else {
+            remove_start_menu_shortcut()
+        }
+    }
+
+    pub fn start_menu_shortcut_installed() -> bool {
+        start_menu_shortcut_path().map(|p| p.is_file()).unwrap_or(false)
+    }
 }
 
 #[cfg(not(windows))]
@@ -394,6 +482,22 @@ mod imp {
         let _ = systemctl(&["--user", "daemon-reload"]);
         Ok("已停止并移除 systemd 用户服务。".to_string())
     }
+
+    pub fn install_start_menu_shortcut(_exe: &Path, _config: &Path) -> Result<String, String> {
+        Err("当前系统不支持 Windows 开始菜单快捷方式".to_string())
+    }
+
+    pub fn remove_start_menu_shortcut() -> Result<String, String> {
+        Err("当前系统不支持 Windows 开始菜单快捷方式".to_string())
+    }
+
+    pub fn set_start_menu_shortcut(_enabled: bool, _exe: &Path, _config: &Path) -> Result<String, String> {
+        Err("当前系统不支持 Windows 开始菜单快捷方式".to_string())
+    }
+
+    pub fn start_menu_shortcut_installed() -> bool {
+        false
+    }
 }
 
 pub fn autostart_status() -> AutostartStatus {
@@ -406,6 +510,26 @@ pub fn install_autostart(exe: &Path, config: &Path) -> Result<String, String> {
 
 pub fn uninstall_autostart() -> Result<String, String> {
     imp::uninstall()
+}
+
+/// 在开始菜单创建 Lumen 快捷方式（使用内置图标，指向当前 exe 与配置文件）。
+pub fn install_start_menu_shortcut(exe: &Path, config: &Path) -> Result<String, String> {
+    imp::install_start_menu_shortcut(exe, config)
+}
+
+/// 移除 Lumen 的开始菜单快捷方式。
+pub fn remove_start_menu_shortcut() -> Result<String, String> {
+    imp::remove_start_menu_shortcut()
+}
+
+/// 按开关创建或移除开始菜单快捷方式。
+pub fn set_start_menu_shortcut(enabled: bool, exe: &Path, config: &Path) -> Result<String, String> {
+    imp::set_start_menu_shortcut(enabled, exe, config)
+}
+
+/// 开始菜单快捷方式当前是否存在。
+pub fn start_menu_shortcut_installed() -> bool {
+    imp::start_menu_shortcut_installed()
 }
 
 #[cfg(test)]

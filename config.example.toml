@@ -99,3 +99,14 @@ enabled = true
 # days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # enabled = true
 # targets = ["*风扇*"]
+
+[ui]
+# 是否隐藏系统托盘图标（任务栏右下角通知区域 / Windows 11 的 ^ 隐藏图标面板）。
+# false（默认）：显示托盘图标；true：不显示托盘图标，但程序仍在后台运行，定时开关灯与灯光守护继续生效。
+# 隐藏图标后，可通过 `lumen open` 或重新启动 Lumen 显示窗口；可在窗口「设置」页随时恢复显示图标，或修改本项后热重载生效。
+# 彻底退出请使用 `lumen stop`（或恢复图标后从托盘菜单退出）。
+hide_tray_icon = false
+# 是否在 Windows 开始菜单（%APPDATA%\Microsoft\Windows\Start Menu\Programs\Lumen.lnk）创建 Lumen 快捷方式。
+# true：开始菜单可搜索到 Lumen，带应用图标，点击即可打开窗口；false：移除快捷方式。
+# 可在界面「设置」页随时切换，也可用 `lumen start-menu on|off|status` 管理。
+start_menu_shortcut = false
